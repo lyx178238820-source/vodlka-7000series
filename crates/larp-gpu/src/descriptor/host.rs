@@ -97,6 +97,16 @@ pub(crate) struct HostHeap {
     null_why: Vec<std::sync::atomic::AtomicU8>,
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        // The heap's range is only for device-removed reports; drop it with
+        // the heap so replaced heaps leave no stale ranges behind.
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(start, _, step, sampler)| {
+            !(start == self.gpu && step == u64::from(self.step) && sampler == self.sampler)
+        });
+    }
+}
+
 /// The key in `made` of a slot that shows a view made from its record while
 /// that record names another texture now ([`HostHeap::make_from`]): a key
 /// no record has (generation 0, which no record of a table entry carries
