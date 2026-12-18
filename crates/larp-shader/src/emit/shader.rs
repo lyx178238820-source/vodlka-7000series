@@ -896,6 +896,13 @@ impl Shader {
             self.m.place_shared =
                 self.threads.is_some() && self.mesh.is_none() && super::host_is_amd() && super::lower::place_values();
             self.m.optimise(passes);
+            if self.threads.is_some()
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && super::by_hash::screen_probe_reuse(super::by_hash::current_hash())
+            {
+                self.m.reuse_screen_probe_values(passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

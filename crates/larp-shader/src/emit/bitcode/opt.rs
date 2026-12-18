@@ -63,6 +63,7 @@ use crate::emit::shader::{
 };
 
 mod values;
+mod screen_probe;
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
