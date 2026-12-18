@@ -110,6 +110,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXEVENT_THREADS",
     "LARP_STAGING_IDLE_MS",
     "LARP_DSTORAGE_STAGING_MB",
+    "LARP_FIRST_SEND_RETRY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
