@@ -210,10 +210,57 @@ enum Console {
     SeriesS,
 }
 
+/// 兼容 v1.3.3 启动器：在进程启动极早期读取同目录 `launcher-config.json` 中的
+/// `customEnv` 键值对并注入到当前进程环境变量，避免旧启动器忽略优化开关。
+fn load_launcher_custom_env() -> Vec<(String, String)> {
+    let mut applied = Vec::new();
+    let Ok(exe) = std::env::current_exe() else {
+        return applied;
+    };
+    let Some(dir) = exe.parent() else {
+        return applied;
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("launcher-config.json")) else {
+        return applied;
+    };
+    let Some(pos) = text.find("\"customEnv\"") else {
+        return applied;
+    };
+    let rest = &text[pos + "\"customEnv\"".len()..];
+    let Some(open) = rest.find('{') else {
+        return applied;
+    };
+    let rest = &rest[open + 1..];
+    let Some(close) = rest.find('}') else {
+        return applied;
+    };
+    for line in rest[..close].split(',') {
+        let mut parts = line.splitn(2, ':');
+        let (Some(raw_k), Some(raw_v)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let k = raw_k.trim().trim_matches('"');
+        let v = raw_v.trim().trim_matches('"');
+        if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            // SAFETY: 在 main() 单线程最早期阶段调用，尚无其他工作线程读取环境变量。
+            unsafe {
+                std::env::set_var(k, v);
+            }
+            applied.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    applied
+}
+
 fn main() -> Result<()> {
+    let custom_env = load_launcher_custom_env();
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    if !custom_env.is_empty() {
+        let summary: Vec<String> = custom_env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        tracing::info!(custom_env = %summary.join(" "), "loaded launcher-config.json customEnv");
+    }
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
