@@ -10,7 +10,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -151,27 +152,6 @@ impl QueueAccounting {
         }
         term.outstanding += 1;
         Some(WorkGuard(Arc::clone(self)))
-    }
-
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
     }
 
     fn take_ready_termination_callbacks(
@@ -479,17 +459,8 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            DELAY_SCHEDULER.schedule(deadline, self.clone(), port, scheduled);
         }
         S_OK
     }
@@ -519,7 +490,140 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(DELAY_SCHEDULER.drain_for(&self.accounting));
         pending
+    }
+}
+
+/// 延迟任务条目，按到期时间与提交序号构成最小堆排序。
+struct DelayedEntry {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    scheduled: ScheduledTask,
+}
+
+impl PartialEq for DelayedEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedEntry {}
+
+impl PartialOrd for DelayedEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+/// 全局共享延迟调度器：用单一后台计时线程替代每次 delay_ms > 0 都新建 OS 线程。
+struct DelayScheduler {
+    heap: Mutex<BinaryHeap<Reverse<DelayedEntry>>>,
+    cv: Condvar,
+    next_seq: AtomicU64,
+}
+
+static DELAY_SCHEDULER: LazyLock<DelayScheduler> = LazyLock::new(|| {
+    let sched = DelayScheduler {
+        heap: Mutex::new(BinaryHeap::new()),
+        cv: Condvar::new(),
+        next_seq: AtomicU64::new(0),
+    };
+    std::thread::spawn(|| {
+        larp_tracy::thread_name("xasync: delay timer");
+        super::placement::title_thread();
+        DELAY_SCHEDULER.run_loop();
+    });
+    sched
+});
+
+impl DelayScheduler {
+    fn schedule(&self, deadline: Instant, queue: Arc<Queue>, port: u32, scheduled: ScheduledTask) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let entry = DelayedEntry {
+            deadline,
+            seq,
+            queue,
+            port,
+            scheduled,
+        };
+        let mut heap = lock(&self.heap);
+        let notify = heap
+            .peek()
+            .is_none_or(|top| entry.deadline < top.0.deadline);
+        heap.push(Reverse(entry));
+        if notify {
+            self.cv.notify_one();
+        }
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut heap = lock(&self.heap);
+        if heap.is_empty() {
+            return Vec::new();
+        }
+        let mut kept = Vec::with_capacity(heap.len());
+        let mut cancelled = Vec::new();
+        while let Some(Reverse(entry)) = heap.pop() {
+            if Arc::ptr_eq(&entry.queue.accounting, accounting) {
+                cancelled.push(entry.scheduled);
+            } else {
+                kept.push(Reverse(entry));
+            }
+        }
+        *heap = BinaryHeap::from(kept);
+        if !cancelled.is_empty() {
+            self.cv.notify_one();
+        }
+        cancelled
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let mut due = Vec::new();
+            {
+                let mut heap = lock(&self.heap);
+                loop {
+                    let Some(Reverse(top)) = heap.peek() else {
+                        heap = self.cv.wait(heap).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if top.deadline <= now {
+                        while heap.peek().is_some_and(|Reverse(e)| e.deadline <= now) {
+                            if let Some(Reverse(entry)) = heap.pop() {
+                                due.push(entry);
+                            }
+                        }
+                        break;
+                    }
+                    let wait = top.deadline.saturating_duration_since(now);
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(heap, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    heap = guard;
+                }
+            }
+            // 在调度器锁外投递或取消，避免锁顺序嵌套。
+            for entry in due {
+                if entry.queue.accounting.is_terminated() {
+                    entry.scheduled.run(true);
+                } else if let Err(scheduled) = entry.queue.deliver(entry.port, entry.scheduled) {
+                    scheduled.run(true);
+                }
+            }
+        }
     }
 }
 

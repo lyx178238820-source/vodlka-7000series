@@ -374,15 +374,23 @@ fn unaligned_blocks() -> bool {
 /// Shapes by description key, first level shown and whether the texture is
 /// a mip handle's (`crate::mips`); `None`: the layout library does not know
 /// the description.
-static SHAPES: Mutex<BTreeMap<([u32; 14], u32, bool), Option<Arc<Shape>>>> = Mutex::new(BTreeMap::new());
+/// 使用 RwLock<HashMap> 使多线程读快路径完全并发，消除 Mutex<BTreeMap> 独占锁竞争。
+static SHAPES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<([u32; 14], u32, bool), Option<Arc<Shape>>>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
 fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
-    if let Some(s) = SHAPES.lock().unwrap_or_else(|e| e.into_inner()).get(&(*key, first, handle)) {
+    let lookup = (*key, first, handle);
+    if let Some(s) = SHAPES.read().unwrap_or_else(|e| e.into_inner()).get(&lookup) {
         return s.clone();
     }
     let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    SHAPES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(lookup)
+        .or_insert_with(|| made.clone())
+        .clone()
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
