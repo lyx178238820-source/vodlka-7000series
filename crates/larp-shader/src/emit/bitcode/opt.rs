@@ -674,6 +674,59 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// `LARP_CSE_LOCAL`: bit 0 handles (binding handles and their annotations), bit 1 lane
+/// booleans (`and`/`or`/`xor` of `i1`), and (after `@`) an optional comma list of program
+/// hashes the mode is limited to. Unset or unrecognised: off (0).
+fn parse_cse_local(value: &str) -> (u8, Option<Vec<u64>>) {
+    let v = value.trim();
+    let (kind, hashes) = v.split_once('@').unwrap_or((v, ""));
+    let mode = match kind {
+        "handles" => 1,
+        "bools" => 2,
+        "both" => 3,
+        _ => 0,
+    };
+    let only: Vec<u64> = hashes
+        .split(',')
+        .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+        .collect();
+    (mode, (!only.is_empty()).then_some(only))
+}
+
+/// [`parse_cse_local`] as it applies to program `hash`.
+#[cfg(test)]
+fn cse_local_mode_of(value: &str, hash: u64) -> u8 {
+    let (mode, only) = parse_cse_local(value);
+    match only {
+        Some(hs) if !hs.contains(&hash) => 0,
+        _ => mode,
+    }
+}
+
+/// `LARP_CSE_LOCAL` as it applies to the program being emitted on this thread.
+pub(crate) fn cse_local_mode() -> u8 {
+    static MODE: std::sync::OnceLock<(u8, Option<Vec<u64>>)> = std::sync::OnceLock::new();
+    let (mode, only) = MODE.get_or_init(|| parse_cse_local(&std::env::var("LARP_CSE_LOCAL").unwrap_or_default()));
+    match only {
+        Some(hs) if !hs.contains(&crate::emit::by_hash::current_hash()) => 0,
+        _ => *mode,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A `LARP_CSE_LOCAL` mode for the test on this thread, without touching the environment.
+    static CSE_LOCAL_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+fn active_cse_local_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = CSE_LOCAL_OVERRIDE.with(|c| c.get()) {
+        return mode;
+    }
+    cse_local_mode()
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -3326,6 +3379,24 @@ impl Module {
         }
     }
 
+    /// `LARP_CSE_LOCAL`: kinds of pure values kept block-local: `handles` (binding
+    /// handles and their annotations), `bools` (and/or/xor of lane bits), `both`.
+    fn cse_local_extra(&self, i: u32, mode: u8) -> bool {
+        if mode == 0 {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Call(f, _) if mode & 1 != 0 => {
+                let name = self.funcs[*f as usize].name.as_str();
+                name == "dx.op.createHandleFromBinding" || name == "dx.op.annotateHandle"
+            }
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _) if mode & 2 != 0 => {
+                matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(1))
+            }
+            _ => false,
+        }
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -4307,6 +4378,9 @@ impl Module {
         let mut dom_loads_undo: Vec<Key> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        // `LARP_CSE_LOCAL`: pure values kept block-local instead of shared across blocks.
+        let cse_local = active_cse_local_mode();
+        let mut local = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
@@ -4362,6 +4436,7 @@ impl Module {
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
+            local.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
@@ -4465,7 +4540,9 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    match known.get_or_insert(&ctx, i) {
+                    let keep_local = cse_local != 0 && self.cse_local_extra(i, cse_local);
+                    let set = if keep_local { &mut local } else { &mut known };
+                    match set.get_or_insert(&ctx, i) {
                         Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
@@ -4475,7 +4552,11 @@ impl Module {
                             continue;
                         }
                         Lookup::Hit(_) => {}
-                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                        Lookup::Inserted(hash) => {
+                            if !keep_local {
+                                known_undo.push((hash, i));
+                            }
+                        }
                         Lookup::Unkeyable => {}
                     }
                 } else if regions.is_some()
@@ -10204,6 +10285,111 @@ mod tests {
         }
         assert!(count > 0, "no .cdxil files found in {dir}");
         println!("Validated {count} real GTA 6 shaders with dxil.dll!");
+    }
+
+    struct CseLocalGuard;
+
+    impl Drop for CseLocalGuard {
+        fn drop(&mut self) {
+            super::CSE_LOCAL_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+
+    fn set_cse_local(mode: Option<u8>) -> CseLocalGuard {
+        super::CSE_LOCAL_OVERRIDE.with(|c| c.set(mode));
+        CseLocalGuard
+    }
+
+    /// `entry` computes one `i1` and; `next` computes it again (twice) in a second block.
+    fn bool_cse_module() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let next = m.new_block();
+        let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let c0 = m.cmp(entry, pred::EQ, z, one);
+        let c1 = m.cmp(entry, pred::EQ, one, two);
+        let _ = m.bin(entry, Bin::And, c0, c1);
+        m.terminate(entry, Term::Br(next));
+        let _ = m.bin(next, Bin::And, c0, c1);
+        let _ = m.bin(next, Bin::And, c0, c1);
+        m.terminate(next, Term::Ret);
+        (m, next)
+    }
+
+    #[test]
+    fn cse_local_parses_bools_handles_both_and_program_hashes() {
+        use super::{cse_local_mode_of, parse_cse_local};
+        assert_eq!(parse_cse_local(""), (0, None));
+        assert_eq!(parse_cse_local(" off "), (0, None));
+        assert_eq!(parse_cse_local("bools"), (2, None));
+        assert_eq!(parse_cse_local(" handles "), (1, None));
+        assert_eq!(parse_cse_local("both"), (3, None));
+        let (mode, only) = parse_cse_local("bools@0x1234,abcd");
+        assert_eq!(mode, 2);
+        assert_eq!(only, Some(vec![0x1234, 0xabcd]));
+        assert_eq!(cse_local_mode_of("bools", 0x1234), 2);
+        assert_eq!(cse_local_mode_of("bools@0x1234,abcd", 0xabcd), 2);
+        assert_eq!(cse_local_mode_of("bools@0x1234,abcd", 0x9999), 0);
+        assert_eq!(cse_local_mode_of("handles@", 7), 1);
+        assert!(crate::SWITCHES.contains(&"LARP_CSE_LOCAL"));
+    }
+
+    #[test]
+    fn cse_local_extra_classifies_bools_and_handles() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (z, one) = (m.i32(0), m.i32(1));
+        let c0 = m.cmp(entry, pred::EQ, z, one);
+        let c1 = m.cmp(entry, pred::EQ, one, z);
+        let bool_and = m.bin(entry, Bin::And, c0, c1);
+        let int_and = m.bin(entry, Bin::And, z, one);
+        let h_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(h_ty);
+        let f_bind = m.function("dx.op.createHandleFromBinding", h_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function("dx.op.annotateHandle", h_ty, Some(Attr::ReadNone), false);
+        let op_bind = m.i32(217);
+        let op_ann = m.i32(216);
+        let bind = m.call(entry, f_bind, vec![op_bind, z]);
+        let ann = m.call(entry, f_ann, vec![op_ann, z]);
+        let idx = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected instruction"),
+        };
+        let (b, i, hb, ha) = (idx(bool_and), idx(int_and), idx(bind), idx(ann));
+        // `bools` (bit 1) covers only and/or/xor of i1.
+        assert!(m.cse_local_extra(b, 2));
+        assert!(m.cse_local_extra(b, 3));
+        assert!(!m.cse_local_extra(b, 0));
+        assert!(!m.cse_local_extra(b, 1));
+        assert!(!m.cse_local_extra(i, 2));
+        assert!(!m.cse_local_extra(i, 3));
+        // `handles` (bit 0) covers binding handles and annotations.
+        assert!(m.cse_local_extra(hb, 1));
+        assert!(m.cse_local_extra(ha, 1));
+        assert!(m.cse_local_extra(hb, 3));
+        assert!(!m.cse_local_extra(hb, 0));
+        assert!(!m.cse_local_extra(hb, 2));
+    }
+
+    #[test]
+    fn cse_local_bools_keeps_lane_booleans_block_local() {
+        let (mut m, next) = bool_cse_module();
+        m.optimise(REUSE);
+        assert_eq!(m.blocks[next].body.len(), 0, "default shares the bool across blocks");
+
+        let _guard = set_cse_local(Some(2));
+        let (mut m, next) = bool_cse_module();
+        m.optimise(REUSE);
+        assert_eq!(m.blocks[next].body.len(), 1, "bools keeps one copy per block, still reuses within it");
     }
 }
 

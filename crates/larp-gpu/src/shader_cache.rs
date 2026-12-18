@@ -198,14 +198,7 @@ fn build() -> &'static [u8; 32] {
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
+        hash_switches(&mut hash, &|name| std::env::var_os(name));
         // And `LARP_KILLS_GO_ON` as it comes out (larp #3535; not among the switches above):
         // which of the programs `LARP_NO_LIVE_QUADS` takes have every lane go on past the kill
         // (an AMD card's default but on RDNA 2), nothing where it takes no program: on another
@@ -219,6 +212,19 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// Feeds every `LARP_` switch a translation reads (`larp_shader::SWITCHES`) and its value,
+/// as `get` returns it, into the translator key.
+fn hash_switches(hash: &mut blake3::Hasher, get: &dyn Fn(&str) -> Option<std::ffi::OsString>) {
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = get(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
 }
 
 /// The translation of a console shader container, from the cache when
@@ -736,5 +742,25 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn cse_local_switch_changes_the_translator_cache_key() {
+        assert!(larp_shader::SWITCHES.contains(&"LARP_CSE_LOCAL"));
+        let key = |value: Option<&str>| {
+            let mut hash = blake3::Hasher::new();
+            hash_switches(&mut hash, &|name| {
+                (name == "LARP_CSE_LOCAL").then(|| value.map(std::ffi::OsString::from)).flatten()
+            });
+            *hash.finalize().as_bytes()
+        };
+        let off = key(None);
+        let bools = key(Some("bools"));
+        let handles = key(Some("handles"));
+        let both = key(Some("both"));
+        assert_ne!(off, bools);
+        assert_ne!(off, handles);
+        assert_ne!(bools, handles);
+        assert_ne!(bools, both);
     }
 }
