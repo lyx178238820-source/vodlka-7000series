@@ -306,6 +306,9 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// A compute program for a Radeon card, whose repeated values are placed
+    /// once (`opt::values`; `LARP_PLACE_VALUES`).
+    pub(crate) place_shared: bool,
 }
 
 impl Module {
