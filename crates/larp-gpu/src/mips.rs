@@ -1834,6 +1834,7 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 
 // ---------------------------------------------------------------------------
 // Kept textures (module comment).
+mod retention;
 
 /// Frames after a drop when its bytes are taken to be free space of the
 /// heaps by the allocator's own count: the slots that showed the texture keep it for up to
@@ -1851,6 +1852,8 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// A recent return or a kept hit earns priority on the next release.
+    reuse: bool,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1860,8 +1863,9 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// Evict by reuse and age within the kept cache.
+    kept: retention::Kept,
+    history: retention::History,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -1879,6 +1883,9 @@ impl Store {
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
+            if retention::enabled() {
+                self.history.miss(name, crate::frame::current());
+            }
             add(NOT_FOUND, 1);
             return None;
         };
@@ -1896,6 +1903,7 @@ impl Store {
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
+            s.reuse = retention::enabled();
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(FROM_KEPT, 1);
         } else {
@@ -1920,7 +1928,11 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        let reuse = retention::enabled() && self.history.entered(name, crate::frame::current());
+        self.by_name.insert(
+            name,
+            Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, reuse, hashes },
+        );
         true
     }
 
@@ -1938,8 +1950,9 @@ impl Store {
             return;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
+        let (since, reuse) = (self.tick, s.reuse);
+        (s.since, s.bytes) = (since, bytes);
+        self.kept.insert(since, name, bytes, crate::frame::current(), reuse, self.limit);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -1952,7 +1965,7 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
-        if self.kept.is_empty() {
+        if self.kept.len() == 0 {
             return;
         }
         let frame = crate::frame::current();
@@ -1985,6 +1998,7 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
+        self.kept.rebalance(self.limit);
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
                 break;
@@ -2006,7 +2020,7 @@ impl Store {
             .collect();
         let mut dropped = 0;
         for since in picked {
-            if let Some(name) = self.kept.remove(&since) {
+            if let Some((name, _)) = self.kept.remove(&since) {
                 self.drop_named(frame, name);
                 dropped += 1;
             }
@@ -2015,7 +2029,7 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (name, _) = self.kept.pop(frame)?;
         self.drop_named(frame, name)
     }
 
@@ -2024,6 +2038,9 @@ impl Store {
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        if retention::enabled() {
+            self.history.dropped(name, frame);
+        }
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
