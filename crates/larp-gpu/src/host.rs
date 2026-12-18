@@ -2094,6 +2094,10 @@ pub(crate) struct HostList {
     /// (larp #5507).
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// True once `clear()` has run (or the list was created closed) and no
+    /// recording or repeat-mark has touched it since, so `HostList::reset` on
+    /// a recycled idle list can skip the redundant `clear()` pass.
+    clean: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -7029,6 +7033,7 @@ impl Host {
                 card_reads: Mutex::default(),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -11505,8 +11510,10 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if !self.clean.load(Ordering::Acquire) {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -11549,6 +11556,9 @@ impl HostList {
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        if side == LEASE_LIST {
+            self.clean.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -11642,6 +11652,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+        self.clean.store(true, Ordering::Release);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -12159,6 +12170,7 @@ impl HostList {
 
     /// A submission takes this host list for a title list holding `repeat`.
     pub(crate) fn mark(&self, repeat: Repeat) {
+        self.clean.store(false, Ordering::Relaxed);
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
     }

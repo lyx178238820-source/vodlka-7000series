@@ -131,6 +131,9 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// True right after `spare_state()` was installed into this list's state
+    /// (submission detach), until a reset consumes it or `tables_done` mutates it.
+    fresh_state: std::sync::atomic::AtomicBool,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
@@ -177,6 +180,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
+            list.fresh_state.store(false, std::sync::atomic::Ordering::Release);
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
     }
@@ -673,6 +677,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        list.fresh_state.store(true, std::sync::atomic::Ordering::Release);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -771,6 +776,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        list.fresh_state.store(true, std::sync::atomic::Ordering::Release);
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -919,6 +925,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        fresh_state: std::sync::atomic::AtomicBool::new(false),
         thin: thin::Front::default(),
     })
 }
@@ -967,7 +974,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let fresh_state = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -976,11 +983,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
+        list.fresh_state.swap(false, std::sync::atomic::Ordering::AcqRel)
+    };
     with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if fresh_state {
+            state.reset_clean(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }
