@@ -491,13 +491,33 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// Without a sample the allocator keeps its original permissive behaviour.
+/// Optional speculative work instead requires a known amount of spare room.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    growth_sample().is_none_or(|(f, placed, grown)| growth_fits(f, placed, grown, bytes))
+}
+
+fn growth_sample() -> Option<(Figures, u64, u64)> {
+    let (Some(f), at_look) = look() else { return None };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    Some((f, 0, grown))
+}
+
+fn growth_used(f: Figures, placed: u64, grown: u64) -> u128 {
+    u128::from(f.used) + u128::from(placed) + u128::from(grown)
+}
+
+fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+    growth_used(f, placed, grown) + u128::from(bytes) <= u128::from(f.target())
+}
+
+fn room_after_growth(f: Figures, placed: u64, grown: u64) -> u64 {
+    u128::from(f.target()).saturating_sub(growth_used(f, placed, grown)) as u64
+}
+
+/// A pressure hint, never a reservation. The allocator still checks each growth.
+pub(crate) fn growth_room() -> Option<u64> {
+    growth_sample().map(|(f, placed, grown)| room_after_growth(f, placed, grown))
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -800,5 +820,20 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn growth_room_never_underflows_and_growth_fits_is_exact() {
+        let f = Figures { budget: 8 << 30, system: 8 << 30, used: 1 << 30 };
+        let block = 128 << 20;
+        let placed = 64 << 20;
+        let grown = f.target() - f.used - placed - block;
+        assert_eq!(room_after_growth(f, placed, grown), block);
+        assert_eq!(room_after_growth(f, 0, grown), block + placed);
+        assert_eq!(room_after_growth(f, u64::MAX, grown), 0);
+        assert!(!growth_fits(f, u64::MAX, grown, 0));
+        assert!(growth_fits(f, placed, grown, block));
+        assert!(!growth_fits(f, placed + 1, grown, block));
+        assert!(!growth_fits(f, placed, grown + 1, block));
     }
 }
