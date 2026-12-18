@@ -75,7 +75,8 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
         let in_sources = listed.contains(text.as_str());
-        if text.starts_with(DATA_ENTRIES) {
+        let head = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        if head.starts_with(DATA_ENTRIES) {
             assert!(
                 !in_sources,
                 "{name}: data entries are not the translator's sources"
