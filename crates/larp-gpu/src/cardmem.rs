@@ -133,6 +133,11 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// Whether the card's own memory in use is over the launch/system budget.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.used > self.budget
+    }
 }
 
 /// The least margin between the budget and the target. (A sixteenth of the

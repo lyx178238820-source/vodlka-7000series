@@ -251,6 +251,12 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether the host device supports reserved buffers of `class` (the same tier
+/// test [`Sparse::new`] makes), for callers choosing a whole buffer's geometry.
+pub(crate) fn supports(class: Class) -> bool {
+    crate::host::host().is_some_and(|host| tier(&host.device) >= class.tier())
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs

@@ -1836,6 +1836,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            fresh_state: std::sync::atomic::AtomicBool::new(false),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
