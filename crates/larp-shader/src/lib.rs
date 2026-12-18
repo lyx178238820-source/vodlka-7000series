@@ -105,6 +105,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_F16_NATIVE",
     "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",
+    "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
@@ -113,4 +114,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_TEST_NO_SITES",
+    "LARP_UNIFORM_FIRST_LANE",
 ];
