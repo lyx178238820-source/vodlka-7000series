@@ -702,14 +702,19 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
 
 /// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
 /// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
-/// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, and RX 9070 XT reports on
-/// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28).
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+/// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, RX 9070 XT reports on
+/// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28), and RX 7900 XT (RDNA 3)
+/// device removals (`b5640b1075483a54`, `d42a2d8a9d2c954a`, `a5650efaef2741c6`, `ee78da6862364ddd`).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 9] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
+    0xa565_0efa_ef27_41c6,
     0xb375_6505_5f2f_7d3b,
+    0xb564_0b10_7548_3a54,
     0xc10e_7d95_d826_6d2a,
+    0xd42a_2d8a_9d2c_954a,
+    0xee78_da68_6236_4ddd,
 ];
 
 impl KillsGoOn {
