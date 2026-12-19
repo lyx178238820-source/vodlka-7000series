@@ -2613,7 +2613,7 @@ impl Shadow {
             None
         };
         let (buffer, object_direct) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map, len as usize)))),
             None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -4398,12 +4398,13 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
+/// from `offset` in `upload` to byte `at` of `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4494,10 +4495,18 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
-    // allow it (falls through to the queued upload otherwise).
-    if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
-        return;
+    // `LARP_OBJECT_DIRECT`: striped 4 KiB dirty-tracked close/open-use upload
+    // (skips unchanged stripes, writes free stripes in place, and queues only
+    // busy dirty sub-ranges); falls back to whole-object direct/queued when
+    // `LARP_OBJECT_STRIPED=0`.
+    if matches!(why, Upload::Written) && shadow.object_direct.is_some() {
+        if objdirect::close_striped(shadow) {
+            return;
+        }
+        if let Some(write) = objdirect::begin(shadow, crate::bufobj::Sent::Close) {
+            write.finish();
+            return;
+        }
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -4557,23 +4566,38 @@ fn owned_upload_held(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
-            #[cfg(feature = "diagnostics")]
-            {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
+            // A post-cut fallback can race a reserved first write. Wait for
+            // its stores to drain before taking a later snapshot, and keep
+            // per-stripe content hashes synchronized for later striped closes.
+            let mut writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            if let Some(state) = writing.as_deref_mut().filter(|_| objdirect::striped_enabled()) {
+                objdirect::with_snapshot(len as usize, |snap| {
+                    if !crate::host::read_title(shadow.start as *const u8, snap) {
+                        snap.fill(0);
+                    }
+                    into.copy_from_slice(snap);
+                    state.record_full(snap);
+                    crate::bufobj::sent(object, why, snap);
+                });
+            } else {
+                // Diagnostics builds' check hashes what goes up: read beside,
+                // not from the upload memory (write-combined).
+                #[cfg(feature = "diagnostics")]
+                {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::bufobj::sent(object, why, &beside);
                 }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, why, into);
                 }
-                crate::bufobj::sent(object, why, into);
             }
         }
         None => {
@@ -4597,8 +4621,8 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    objdirect::queued(shadow);
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
+    objdirect::queued(shadow, 0, len);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4619,7 +4643,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
-        objdirect::taken(&send.copy, number);
+        objdirect::taken(&send.copy, send.at, send.len, number);
     }
     sends
 }
