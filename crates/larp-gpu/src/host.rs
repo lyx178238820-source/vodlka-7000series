@@ -15057,7 +15057,29 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                // 可选的在途 Present 帧数上限（LARP_PRESENT_MAX_INFLIGHT=1..4），
+                // 防止 VODKA 无上限向图形队列堆积在途帧，避免与外挂帧生成（OptiScaler XeFG 3x）抢占队列引发雪崩。
+                static MAX_INFLIGHT: OnceLock<Option<usize>> = OnceLock::new();
+                let max_inflight = *MAX_INFLIGHT.get_or_init(|| {
+                    std::env::var("LARP_PRESENT_MAX_INFLIGHT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|&n| n >= 1)
+                });
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                if let Some(limit) = max_inflight {
+                    let mut pending: Vec<u64> = p
+                        .ahead
+                        .iter()
+                        .filter_map(|(_, flown)| (*flown > finished).then_some(*flown))
+                        .collect();
+                    if pending.len() >= limit {
+                        pending.sort_unstable();
+                        let target = pending[pending.len() - limit];
+                        relay_wait(10, |_| FINISHED.load(Ordering::Acquire) >= target);
+                        finished = FINISHED.load(Ordering::Acquire);
+                    }
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
