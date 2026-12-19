@@ -5,6 +5,8 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+mod nonuniform;
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -752,6 +754,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let nonuniform = nonuniform::for_index(index, nonuniform);
         let index = if self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
@@ -888,6 +891,9 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
+        // The per-lane descriptor indices of the decal and RDNA 2 lighting programs
+        // (`nonuniform`) keep their marks, including after divergent joins.
+        self.m.set_keep_non_uniform(nonuniform::protect_marks());
         self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
