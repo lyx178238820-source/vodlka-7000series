@@ -167,6 +167,8 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// On a Radeon, what a top level holds where it would hold nothing.
+    stand_in: Option<StandIn>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -174,6 +176,24 @@ struct Ready {
     #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
+}
+
+/// A bottom level of one triangle a tenth of a millimetre wide, and one instance of it far
+/// below the world.
+///
+/// AMD's driver gives a top level without an active instance the address 0 (GPURT's
+/// `PostHwBvhBuild`: "Overwrite the GPU VA to 0 to properly designate the TLAS as empty").
+/// Its ray query ends at once there, but what a program reads of the hit afterwards is loaded
+/// through that address, also where nothing was hit, and the device is removed. The programs
+/// do read it (3592426e3e9142d8, Primary_GatherVBuffer_WithFar, its committed instance index),
+/// so on a Radeon no top level of ours is built without an active instance: one of no
+/// instances gets this one ([`host_inputs`]), and a first instance that would not be active
+/// names this bottom level ([`INSTANCES`]).
+struct StandIn {
+    _level: ID3D12Resource,
+    level: u64,
+    _instance: ID3D12Resource,
+    instance: u64,
 }
 
 /// The positions' pool and passes.
@@ -324,7 +344,8 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let stand_in = if larp_shader::emit::host_is_amd() { make_stand_in(host, &device) } else { None };
+    let empty = make_empty(host, &device, stand_in.as_ref())?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -334,6 +355,7 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        stand_in,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -596,16 +618,86 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// The empty top level, built on a list of ours and run now; with `stand_in`, of that alone.
+fn make_empty(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    stand_in: Option<&StandIn>,
+) -> Option<ID3D12Resource> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        NumDescs: u32::from(stand_in.is_some()),
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: stand_in.map_or(0, |s| s.instance),
+        },
         ..Default::default()
     };
+    let structure = build_ours(host, device, &inputs)?;
+    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    Some(structure)
+}
+
+/// [`StandIn`], built on a list of ours and run now.
+fn make_stand_in(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<StandIn> {
+    let filled = |bytes: &[u8]| -> Option<(ID3D12Resource, u64)> {
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::RayTracing, 256)?;
+        // SAFETY: a mapped buffer of 256 bytes, of which `bytes` takes at most 64; a live buffer.
+        let gpu = unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            buffer.GetGPUVirtualAddress()
+        };
+        Some((buffer, gpu))
+    };
+    const WIDE: f32 = 1.0e-4;
+    let corners = [0.0, 0.0, 0.0, WIDE, 0.0, 0.0, 0.0, WIDE, 0.0f32];
+    let (_corners, corners_gpu) = filled(&corners.map(f32::to_le_bytes).concat())?;
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                VertexCount: 3,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: corners_gpu, StrideInBytes: 12 },
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        NumDescs: 1,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &raw const geometry },
+        ..Default::default()
+    };
+    let structure = build_ours(host, device, &inputs)?;
+    crate::host::name(&structure, || "host ray tracing: the stand-in bottom level".into());
+    // SAFETY: a live buffer.
+    let level = unsafe { structure.GetGPUVirtualAddress() };
+    // A thousand times as wide, so that its box has an extent that far from the origin.
+    const SCALE: f32 = 1000.0;
+    const BELOW: f32 = -100_000.0;
+    let rows = [SCALE, 0.0, 0.0, 0.0, 0.0, SCALE, 0.0, 0.0, 0.0, 0.0, SCALE, BELOW];
+    let mut described = rows.map(f32::to_le_bytes).concat();
+    // The instance ID 0 under the mask 0xFF; no hit group offset and no flags; the bottom level.
+    described.extend([0xFF00_0000u32, 0].map(u32::to_le_bytes).concat());
+    described.extend(level.to_le_bytes());
+    let (instances, instance) = filled(&described)?;
+    Some(StandIn { _level: structure, level, _instance: instances, instance })
+}
+
+/// A structure of our own of `inputs`, built on a list of ours and run now. What the inputs
+/// name is held by the caller until then: [`Host::execute`](crate::host::Host::execute) keeps
+/// only what the list does.
+fn build_ours(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<ID3D12Resource> {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    // SAFETY: inputs whose descriptions live through the call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -613,14 +705,13 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     )?;
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
-    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-            Inputs: inputs,
+            Inputs: *inputs,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
@@ -3097,6 +3188,11 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // On a Radeon a top level of no instances is made of one that nothing hits ([`StandIn`]).
+    let (count, instances) = match made().and_then(|r| r.stand_in.as_ref()) {
+        Some(s) if top && count == 0 => (1, s.instance),
+        _ => (count, instances),
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3601,8 +3697,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let out_gpu = unsafe { out.GetGPUVirtualAddress() };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, live.entries, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let stand_in = ready.stand_in.as_ref().map_or(0, |s| s.level);
+            let constants = [job.count, live.entries, bias, 0, stand_in as u32, (stand_in >> 32) as u32];
+            l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             if bound_table != Some(addresses) {
                 l.list.SetComputeRootShaderResourceView(2, addresses[0]);
@@ -4623,7 +4720,7 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+const INSTANCES_ROOT: RootShape = RootShape { constants: 6, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -4801,9 +4898,14 @@ void main(uint3 id : SV_DispatchThreadID) {
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
-/// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
+/// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure. So
+/// does one whose entry has no card address ([`StandIn`]).
+///
+/// With a stand-in (its card address in the last two constants, on a Radeon: [`StandIn`]) the
+/// first instance is never left inactive: without a bottom level, with mask 0 or with a
+/// transform of zeros it names the stand-in, where it is.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; uint2 stand_in; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -4835,7 +4937,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
             uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
+            found = entry.x == blas.x && entry.y == blas.y && (entry.z != 0u || entry.w != 0u);
             found_gpu = entry.zw;
         }
         if (found) {
@@ -4846,6 +4948,20 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = uint2(0u, 0u);
             uint was;
             misses.InterlockedAdd(0, 1u, was);
+        }
+    }
+    if (i == 0u && (stand_in.x != 0u || stand_in.y != 0u)) {
+        uint3 turned = (d0.xyz | d1.xyz | d2.xyz) & 0x7F800000u;
+        bool flat = (turned.x | turned.y | turned.z) == 0u;
+        if (flat || d3.x < 0x01000000u || (d3.z == 0u && d3.w == 0u)) {
+            if (flat) {
+                d0.xyz = uint3(0x3F800000u, 0u, 0u);
+                d1.xyz = uint3(0u, 0x3F800000u, 0u);
+                d2.xyz = uint3(0u, 0u, 0x3F800000u);
+            }
+            d3.x |= 0xFF000000u;
+            d3.zw = stand_in;
+            copy = 4294967295u;
         }
     }
     outb.Store4(64u * i, d0);
