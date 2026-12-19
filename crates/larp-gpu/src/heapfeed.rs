@@ -60,6 +60,7 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod compact;
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
 
@@ -358,6 +359,10 @@ trait SmallEntry: Copy {
     fn at(&self) -> u64;
     fn len(&self) -> u32;
     fn order_key(&self) -> u64;
+
+    fn sort_by_address(writes: &mut [Self]) {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
 }
 
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
@@ -398,6 +403,10 @@ struct ShardedSmallWrite {
 }
 
 impl SmallEntry for ShardedSmallWrite {
+    fn sort_by_address(writes: &mut [Self]) {
+        compact::sort(writes);
+    }
+
     #[inline]
     fn at(&self) -> u64 {
         self.at
@@ -454,7 +463,7 @@ fn coalesce_spans_into<W: SmallEntry>(
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    W::sort_by_address(writes);
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -3239,9 +3248,18 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Sends the queued heap bytes ahead of submission `number`. Staging cuts
-/// remain alive until that submission finishes on its own queue.
-pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+fn small_scatter_candidate(writes: &[ShardedSmallWrite]) -> bool {
+    writes.len() >= 512 && writes.iter().all(|w| w.len != 0 && (w.at | u64::from(w.len)) & 3 == 0)
+}
+
+/// Sends the queued heap bytes ahead of submission `number`. The second
+/// slice, if present, is disjoint from the first and contains only sorted,
+/// nonoverlapping small-write spans. Staging cuts live through submission.
+pub(crate) fn send(
+    number: u64,
+    allow_small: bool,
+    send: impl FnOnce(&[CopyUp<&ID3D12Resource>], &[CopyUp<&ID3D12Resource>]),
+) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -3288,6 +3306,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     };
+    let mut small_start = None;
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
@@ -3309,7 +3328,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
         partition_overlapping_small_writes(&queued, writes, small_min, small_max, overlap_writes, conflict_seqs);
-        if !writes.is_empty() {
+        let split = allow_small && small_scatter_candidate(writes);
+        if !split && !writes.is_empty() {
             // Merge `cards_own`, all large `queued` spans, and any `overlap_writes`
             // spans into non-bridgeable barriers so every clean small write gets
             // full `COALESCE_GAP` coalescing in one pass without ever crossing a
@@ -3376,6 +3396,24 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             queued.sort_unstable_by_key(|q| q.seq);
             overlap_writes.clear();
         }
+        if split {
+            // Only the clean component commutes with the ordered prefix.
+            // Append after its final sort and never bridge a gap over it.
+            small_start = Some(queued.len());
+            flush_sharded_batch(
+                writes,
+                scratch_pool,
+                heap_start,
+                cards_own_slice,
+                0,
+                number,
+                staging,
+                blocks,
+                block_buf,
+                &mut queued,
+                &mut made,
+            );
+        }
         writes.clear();
         if writes.capacity() > 65536 {
             writes.shrink_to(65536);
@@ -3402,6 +3440,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if crate::cardzones::times() {
         lie(&queued);
     }
+    let normal_count = small_start.unwrap_or(queued.len());
     const STACK_COPIES: usize = 64;
     if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
@@ -3421,7 +3460,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let copies = unsafe {
             std::slice::from_raw_parts(stack.as_ptr().cast::<CopyUp<&ID3D12Resource>>(), queued.len())
         };
-        send(copies);
+        let (normal, small) = copies.split_at(normal_count);
+        send(normal, small);
     } else {
         let copies: Vec<_> = queued
             .iter()
@@ -3434,7 +3474,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 len: q.len,
             })
             .collect();
-        send(&copies);
+        let (normal, small) = copies.split_at(normal_count);
+        send(normal, small);
     }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.

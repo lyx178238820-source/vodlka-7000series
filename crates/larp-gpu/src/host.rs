@@ -25,6 +25,9 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod fence_wait;
+mod small_scatter;
+#[cfg(test)]
+mod small_scatter_test;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -3285,10 +3288,17 @@ RWByteAddressBuffer dst : register(u0);
 void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
     uint idx = base_entry + gid.x;
     if (idx >= entry_count) return;
+#ifdef SMALL_SCATTER
+    uint2 e = entries.Load2(idx * 8);
+    uint src_off = (e.x & 0x000fffffu) << 2;
+    uint dst_off = e.y;
+    uint len_dw  = (e.x >> 20) + 1u;
+#else
     uint3 e = entries.Load3(idx * 16);
     uint src_off = e.x;
     uint dst_off = e.y;
     uint len_dw  = e.z;
+#endif
     for (uint i = gtid; i < len_dw; i += 64) {
         uint off = i << 2;
         dst.Store(dst_off + off, src.Load(src_off + off));
@@ -3344,10 +3354,32 @@ mod scatter_range_tests {
 
 struct ScatterBuf {
     until: u64,
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
+    packed: Option<ID3D12Resource>,
     gpu_va: u64,
     data: usize,
     cap_bytes: u64,
+}
+
+struct ScatterArea {
+    gpu_va: u64,
+    data: *mut u8,
+    packed: Option<(ID3D12Resource, ID3D12Resource)>,
+}
+
+impl ScatterBuf {
+    fn area(&self) -> ScatterArea {
+        ScatterArea {
+            gpu_va: self.gpu_va,
+            data: self.data as *mut u8,
+            packed: self.packed.as_ref().map(|packed| (self.buffer.clone(), packed.clone())),
+        }
+    }
+}
+
+struct ScatterGroup {
+    source_index: usize,
+    entries: Vec<ScatterEntry>,
 }
 
 struct HeapScatter {
@@ -3374,7 +3406,13 @@ impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
         let made = (|| -> windows::core::Result<Self> {
             use windows::core::s;
-            let bytes = compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
+            // The two modes are mutually exclusive and fixed for the process.
+            let bytes = if small_scatter::enabled() {
+                let source = format!("#define SMALL_SCATTER 1\n{HEAP_SCATTER_HLSL}");
+                compile(&source, s!("main"), s!("cs_5_1"))?
+            } else {
+                compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?
+            };
             let root = root_signature_from_params(
                 &host.device,
                 &[
@@ -3407,7 +3445,11 @@ impl HeapScatter {
         })();
         match made {
             Ok(s) => {
-                tracing::info!("heap scatter: compute shader ready (replaces batched CopyBufferRegion for fed heap)");
+                if small_scatter::enabled() {
+                    tracing::info!("small heap scatter ready for disjoint writes with packed GPU inputs");
+                } else {
+                    tracing::info!("heap scatter: compute shader ready (replaces batched CopyBufferRegion for fed heap)");
+                }
                 Some(s)
             }
             Err(e) => {
@@ -3444,25 +3486,45 @@ impl HeapScatter {
         self.waited.store(value, Ordering::Relaxed);
     }
 
-    fn acquire(&self, host: &Host, number: u64, need_bytes: u64) -> Option<(u64, *mut u8)> {
+    fn acquire(&self, host: &Host, number: u64, need_bytes: u64, small: bool) -> Option<ScatterArea> {
+        if small != small_scatter::enabled() || (small && need_bytes > small_scatter::MAX_TABLE) {
+            return None;
+        }
         let finished = FINISHED.load(Ordering::Acquire);
         let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buf) = bufs.iter_mut().find(|b| b.until <= finished && b.cap_bytes >= need_bytes) {
             buf.until = number;
-            return Some((buf.gpu_va, buf.data as *mut u8));
+            return Some(buf.area());
         }
-        if bufs.len() >= 8 {
+        if bufs.len() >= small_scatter::MAX_SLOTS {
             bufs.retain(|b| b.until > finished || b.cap_bytes >= need_bytes);
+            if small && bufs.len() >= small_scatter::MAX_SLOTS {
+                return None;
+            }
         }
         drop(bufs);
         let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
-        let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
+        let Some((buffer, data)) = host.upload_buffer(Pool::Upload, cap) else {
+            if small {
+                small_scatter::allocation_failed();
+            }
+            return None;
+        };
         name(&buffer, || "heap scatter entries".into());
         // SAFETY: a live upload buffer.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        let packed = if small {
+            let Some(packed) = host.uav_buffer(Pool::Copies, small_scatter::PACK_BYTES) else {
+                small_scatter::allocation_failed();
+                return None;
+            };
+            Some(packed)
+        } else {
+            None
+        };
         let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
-        bufs.push(ScatterBuf { until: number, _buffer: buffer, gpu_va, data: data as usize, cap_bytes: cap });
-        Some((gpu_va, data))
+        bufs.push(ScatterBuf { until: number, buffer, packed, gpu_va, data: data as usize, cap_bytes: cap });
+        Some(bufs.last()?.area())
     }
 }
 
@@ -7437,20 +7499,36 @@ impl Host {
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
-        crate::heapfeed::send(number, |copies| {
-            if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
-                return;
+        let split = prelude.is_some() && small_scatter::ready();
+        crate::heapfeed::send(number, split, |normal, small| {
+            if !normal.is_empty() {
+                if heap_scatter_on() && self.heap_scatter_send(number, normal, prelude.as_deref_mut()) {
+                    debug_assert!(small.is_empty());
+                    return;
+                }
+                self.record_heap_copies(number, prelude.as_deref_mut(), normal);
             }
-            if let Some(batch) = prelude
-                && batch.heap_scatter.is_some()
-            {
-                self.flush_prelude_sends(batch);
+            if !small.is_empty() && !self.heap_scatter_send(number, small, prelude.as_deref_mut()) {
+                self.record_heap_copies(number, prelude.as_deref_mut(), small);
             }
-            if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
-                scatter.before_heap_copy(self);
-            }
-            self.copy_send(number, copies);
         });
+    }
+
+    fn record_heap_copies(
+        &self,
+        number: u64,
+        prelude: Option<&mut PreludeSends>,
+        copies: &[CopyUp<&ID3D12Resource>],
+    ) {
+        if let Some(batch) = prelude
+            && batch.heap_scatter.is_some()
+        {
+            self.flush_prelude_sends(batch);
+        }
+        if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
+            scatter.before_heap_copy(self);
+        }
+        self.copy_send(number, copies);
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and
@@ -7462,7 +7540,12 @@ impl Host {
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        let small = small_scatter::enabled();
+        if small {
+            if !(64..=(small_scatter::MAX_TABLE / small_scatter::STRIDE) as usize).contains(&copies.len()) {
+                return false;
+            }
+        } else if copies.len() < 64 || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
@@ -7481,20 +7564,18 @@ impl Host {
         };
         let _zone = larp_tracy::zone!("heap scatter upload");
         const CHUNK_BYTES: u64 = 16 * 1024;
-        let upload = |index: usize| copies[index].upload();
-        let plan = copy_stream::prepare(copies.len(), upload);
-        let mut sources = FastMap::default();
-        let mut groups: Vec<(&ID3D12Resource, Vec<ScatterEntry>)> = Vec::new();
+        let mut sources: FastMap<usize, usize> = FastMap::default();
+        let mut groups: Vec<ScatterGroup> = Vec::new();
         let mut sent_copies = 0;
         let mut sent_bytes = 0;
-        plan.emit(upload, |index, at, offset, len| {
+        let mut emit = |index: usize, at: u64, offset: u64, len: u64| {
             let source = copies[index].from;
             let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
                 let group = groups.len();
-                groups.push((source, Vec::new()));
+                groups.push(ScatterGroup { source_index: index, entries: Vec::new() });
                 group
             });
-            let entries = &mut groups[group].1;
+            let entries = &mut groups[group].entries;
             let mut done = 0;
             while done < len {
                 let chunk = (len - done).min(CHUNK_BYTES);
@@ -7508,13 +7589,42 @@ impl Host {
             }
             sent_copies += 1;
             sent_bytes += len;
-        });
-        let entries_len: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
+        };
+        if small {
+            // The coalescer has resolved all overlaps in the sorted tail.
+            let mut end = 0;
+            for (index, copy) in copies.iter().enumerate() {
+                if copy.at < end {
+                    return false;
+                }
+                end = copy.at + copy.len;
+                emit(index, copy.at, copy.offset, copy.len);
+            }
+        } else {
+            let upload = |index: usize| copies[index].upload();
+            let plan = copy_stream::prepare(copies.len(), upload);
+            if plan.is_empty() {
+                return true;
+            }
+            plan.emit(upload, &mut emit);
+        }
+        let entries_len: usize = groups.iter().map(|group| group.entries.len()).sum();
         if entries_len == 0 || entries_len > MAX_SCATTER_ENTRIES {
             return false;
         }
-        let need_bytes = (entries_len * std::mem::size_of::<ScatterEntry>()) as u64;
-        let Some((entries_va, data)) = scatter.acquire(self, number, need_bytes) else {
+        let layout = if small {
+            let Some(layout) = small_scatter::layout(groups.iter().map(|g| g.entries.as_slice())) else {
+                return false;
+            };
+            Some(layout)
+        } else {
+            None
+        };
+        let need_bytes = layout.as_ref().map_or(
+            (entries_len * std::mem::size_of::<ScatterEntry>()) as u64,
+            |layout| layout.table_bytes,
+        );
+        let Some(area) = scatter.acquire(self, number, need_bytes, small) else {
             return false;
         };
         let Some((lease, list)) = self.small_list() else {
@@ -7530,19 +7640,29 @@ impl Host {
         // until this submission finishes. The plan provides disjoint writes.
         let recorded = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
+                let packed_va = layout.as_ref().map(|layout| {
+                    let (table, packed) = area.packed.as_ref().expect("small scatter slot");
+                    layout.record(&list, &groups, copies, table, area.data, packed)
+                });
                 list.ResourceBarrier(&[transition(
                     dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
                 list.SetComputeRootSignature(&scatter.root);
                 list.SetPipelineState(&scatter.pso);
-                list.SetComputeRootShaderResourceView(1, entries_va);
+                list.SetComputeRootShaderResourceView(1, packed_va.unwrap_or(area.gpu_va));
                 list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
                 let mut entry = 0;
-                for (source, entries) in &groups {
+                for group in &groups {
+                    let entries = &group.entries;
                     let end = entry + entries.len();
                     let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
-                    std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
-                    list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
+                    if packed_va.is_none() {
+                        std::ptr::copy_nonoverlapping(
+                            entries.as_ptr(), area.data.cast::<ScatterEntry>().add(entry), entries.len(),
+                        );
+                    }
+                    let source = copies[group.source_index].from;
+                    list.SetComputeRootShaderResourceView(2, packed_va.unwrap_or_else(|| source.GetGPUVirtualAddress()));
                     let mut dispatched = 0;
                     while dispatched < count {
                         let chunk = (count - dispatched).min(65_535);
@@ -7552,6 +7672,11 @@ impl Host {
                         dispatched += chunk;
                     }
                     entry = end;
+                }
+                if let Some((_, packed)) = &area.packed {
+                    list.ResourceBarrier(&[transition(
+                        packed, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
+                    )]);
                 }
                 list.ResourceBarrier(&[transition(
                     dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
