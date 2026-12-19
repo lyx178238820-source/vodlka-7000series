@@ -705,7 +705,7 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
 /// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, RX 9070 XT reports on
 /// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28), and RX 7900 XT (RDNA 3)
 /// device removals (`b5640b1075483a54`, `d42a2d8a9d2c954a`, `a5650efaef2741c6`, `ee78da6862364ddd`).
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 9] = [
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 10] = [
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
@@ -715,6 +715,7 @@ const AMD_UNSAFE_KILLS_GO_ON: [u64; 9] = [
     0xc10e_7d95_d826_6d2a,
     0xd42a_2d8a_9d2c_954a,
     0xee78_da68_6236_4ddd,
+    0xff25_dd14_b2e3_c94b,
 ];
 
 impl KillsGoOn {
