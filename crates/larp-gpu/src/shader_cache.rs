@@ -259,7 +259,12 @@ fn translation(
     // of earlier runs' pipelines, a title thread) translates with them; and part of the key
     // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let fast_fp = fast_fp_for(container);
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_fast_fp_override(fast_fp, || {
+            larp_shader::emit::with_postfx_strips(strips, || translate(c))
+        })
+    };
     let out = match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -267,7 +272,7 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
+            &postfx_key(larp_shader::emit::rules_for(container), strips, fast_fp),
             container,
             translate,
         ),
@@ -275,6 +280,10 @@ fn translation(
     };
     if strips.any() {
         stripped(container, id, strips, &out);
+    }
+    if fast_fp && out.is_ok() {
+        let hash = blake3::hash(container).to_hex();
+        tracing::info!(hash = &hash[..16], entry = id, "fast_fp override active for shader (LARP_FAST_FP_HASHES)");
     }
     out
 }
@@ -379,23 +388,62 @@ pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
     larp_shader::emit::postfx_strips_for(container, asked)
 }
 
+/// 读取 `LARP_FAST_FP_HASHES`（逗号或空白分隔的 16 字符着色器哈希白名单），
+/// 仅对命中哈希启用 `FAST_FP`（保留严格 `FAST_MUL_LEGACY=0`），避免全量 PSO 重编。
+fn fast_fp_hashes() -> &'static std::collections::HashSet<String> {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(raw) = std::env::var("LARP_FAST_FP_HASHES") {
+            for part in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                let s = part.trim().trim_start_matches("0x").to_ascii_lowercase();
+                if s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    set.insert(s);
+                }
+            }
+        }
+        if !set.is_empty() {
+            tracing::info!(
+                count = set.len(),
+                "per-shader FAST_FP whitelist enabled (LARP_FAST_FP_HASHES)"
+            );
+        }
+        set
+    })
+}
+
+/// 判断给定着色器容器是否命中 `LARP_FAST_FP_HASHES`。
+fn fast_fp_for(container: &[u8]) -> bool {
+    let set = fast_fp_hashes();
+    if set.is_empty() {
+        return false;
+    }
+    let hex = blake3::hash(container).to_hex();
+    set.contains(&hex[..16])
+}
+
 /// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
 /// effects left out of it: `rules` unchanged when none is, so every other program keeps its
 /// entry, whatever the options; else a digest of its own for each set of them, so a
 /// translation is never served to a run that leaves out other effects.
-fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
-    if !strips.any() {
+fn postfx_key(rules: [u8; 32], strips: Strips, fast_fp: bool) -> [u8; 32] {
+    if !strips.any() && !fast_fp {
         return rules;
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update(&rules);
-    hasher.update(b"postfx strips");
-    hasher.update(&[
-        u8::from(strips.vignette),
-        u8::from(strips.gradient),
-        u8::from(strips.dof),
-        u8::from(strips.heat_haze),
-    ]);
+    if strips.any() {
+        hasher.update(b"postfx strips");
+        hasher.update(&[
+            u8::from(strips.vignette),
+            u8::from(strips.gradient),
+            u8::from(strips.dof),
+            u8::from(strips.heat_haze),
+        ]);
+    }
+    if fast_fp {
+        hasher.update(b"fast_fp_override");
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -716,22 +764,23 @@ mod tests {
     fn only_a_stripped_program_gets_a_key_of_its_own() {
         let none = Strips::default();
         // Nothing left out: the key part is the rules' own, as before the strips existed.
-        assert_eq!(postfx_key([7; 32], none), [7; 32]);
-        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        assert_eq!(postfx_key([7; 32], none, false), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none, false), [0; 32]);
         let keys = [
-            postfx_key([7; 32], Strips { vignette: true, ..none }),
-            postfx_key([7; 32], Strips { gradient: true, ..none }),
-            postfx_key([7; 32], Strips { dof: true, ..none }),
-            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+            postfx_key([7; 32], Strips { vignette: true, ..none }, false),
+            postfx_key([7; 32], Strips { gradient: true, ..none }, false),
+            postfx_key([7; 32], Strips { dof: true, ..none }, false),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }, false),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }, false),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }, false),
+            postfx_key([7; 32], none, true),
         ];
         for (n, key) in keys.iter().enumerate() {
             assert_ne!(*key, [7; 32]);
             assert!(keys[n + 1..].iter().all(|other| other != key));
         }
         // And of the rules too.
-        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }, false), keys[0]);
     }
 
     #[test]

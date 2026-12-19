@@ -252,6 +252,28 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
+thread_local! {
+    /// 线程局部 FAST_FP 定点覆盖：用于仅对指定高耗时着色器开启硬件 f16/FMax/FMad，
+    /// 同时保留全局严格模式与 FAST_MUL_LEGACY=0，避免全量 PSO 缓存失效和间接光黑块。
+    static FAST_FP_OVERRIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在当前线程闭包执行期间按需开启 `FAST_FP`（退出或 panic 时自动恢复）。
+pub fn with_fast_fp_override<T>(enable: bool, f: impl FnOnce() -> T) -> T {
+    if !enable {
+        return f();
+    }
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FAST_FP_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FAST_FP_OVERRIDE.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass.
@@ -289,10 +311,15 @@ pub fn shader_opt() -> u32 {
         let asked = value.as_deref().is_some_and(|v| !v.trim().is_empty());
         (parse_shader_opt(value.as_deref()), asked)
     });
-    if !asked && amd_strict_fp() {
+    let base = if !asked && amd_strict_fp() {
         passes & !(FAST_FP | FAST_MUL_LEGACY)
     } else {
         passes
+    };
+    if FAST_FP_OVERRIDE.with(|c| c.get()) {
+        base | FAST_FP
+    } else {
+        base
     }
 }
 
@@ -339,6 +366,16 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn fast_fp_override_sets_bit_and_restores_on_exit() {
+    let before = FAST_FP_OVERRIDE.with(|c| c.get());
+    assert!(!before);
+    let inside = with_fast_fp_override(true, || shader_opt() & FAST_FP);
+    assert_eq!(inside, FAST_FP);
+    assert!(!FAST_FP_OVERRIDE.with(|c| c.get()));
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
