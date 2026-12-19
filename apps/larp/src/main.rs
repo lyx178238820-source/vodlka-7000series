@@ -234,8 +234,32 @@ fn load_launcher_custom_env() -> Vec<(String, String)> {
     let Some(close) = rest.find('}') else {
         return applied;
     };
-    for line in rest[..close].split(',') {
-        let mut parts = line.splitn(2, ':');
+    // 按引号外的逗号分割键值对，确保值中包含逗号或冒号（如 LARP_MESH_DRAIN=h1,h2:1）时不被截断。
+    let body = &rest[..close];
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                entries.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < body.len() {
+        entries.push(&body[start..]);
+    }
+    for entry in entries {
+        let mut parts = entry.splitn(2, ':');
         let (Some(raw_k), Some(raw_v)) = (parts.next(), parts.next()) else {
             continue;
         };
