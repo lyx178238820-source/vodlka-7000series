@@ -740,17 +740,27 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
 /// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
 /// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
 /// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, RX 9070 XT reports on
-/// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28), and RX 7900 XT (RDNA 3)
-/// device removals (`b5640b1075483a54`, `d42a2d8a9d2c954a`, `a5650efaef2741c6`, `ee78da6862364ddd`).
-const AMD_UNSAFE_KILLS_GO_ON: [u64; 10] = [
+/// `vodka-rdna` v1.3.0–v1.3.2 (`b37565055f2f7d3b` in list 28), RX 7900 XT (RDNA 3)
+/// device removals (`b5640b1075483a54`, `d42a2d8a9d2c954a`, `a5650efaef2741c6`, `ee78da6862364ddd`),
+/// and RX 7900 XT burning foliage / crop-field fire TDRs (`submission 1658959`:
+/// `PS_OctaFire*`, `PS_OctaSLODFireReZ`, `PS_PropFoliageDeferred*_FireNC`, `PS_DeferredTexturedStd*FireNC`).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 18] = [
+    0x15a9_fb25_edff_aa51,
+    0x2932_083e_8535_5dab,
+    0x2b8c_2800_f436_21d9,
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
+    0x6539_386a_badf_88c7,
+    0x9f6c_b640_bd03_4080,
     0xa565_0efa_ef27_41c6,
     0xb375_6505_5f2f_7d3b,
     0xb564_0b10_7548_3a54,
+    0xb8ca_32a6_899b_87fb,
     0xc10e_7d95_d826_6d2a,
     0xd42a_2d8a_9d2c_954a,
+    0xd7d7_eef8_64e6_68b2,
+    0xd9fc_b8a4_425f_c59b,
     0xee78_da68_6236_4ddd,
     0xff25_dd14_b2e3_c94b,
 ];
