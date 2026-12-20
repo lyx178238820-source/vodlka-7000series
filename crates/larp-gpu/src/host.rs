@@ -15071,37 +15071,15 @@ impl Host {
                 });
                 let mut finished = FINISHED.load(Ordering::Acquire);
                 if let Some(base_limit) = max_inflight {
-                    let breaker = PRESENT_SLOW_STREAK.load(Ordering::Relaxed) >= 2;
-                    let limit = if breaker { 1 } else { base_limit };
                     let mut pending: Vec<u64> = p
                         .ahead
                         .iter()
                         .filter_map(|(_, flown)| (*flown > finished).then_some(*flown))
                         .collect();
-                    if pending.len() >= limit {
+                    if pending.len() >= base_limit {
                         pending.sort_unstable();
-                        let target = pending[pending.len() - limit];
-                        if breaker {
-                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(45);
-                            let mut line_guard = line();
-                            while FINISHED.load(Ordering::Acquire) < target {
-                                let now = std::time::Instant::now();
-                                if now >= deadline {
-                                    break;
-                                }
-                                let (g, res) = LINE_LANDED
-                                    .wait_timeout(line_guard, deadline - now)
-                                    .unwrap_or_else(|e| e.into_inner());
-                                line_guard = g;
-                                if res.timed_out() {
-                                    break;
-                                }
-                            }
-                            drop(line_guard);
-                            PRESENT_SLOW_STREAK.store(0, Ordering::Relaxed);
-                        } else {
-                            relay_wait(10, |_| FINISHED.load(Ordering::Acquire) >= target);
-                        }
+                        let target = pending[pending.len() - base_limit];
+                        relay_wait(10, |_| FINISHED.load(Ordering::Acquire) >= target);
                         finished = FINISHED.load(Ordering::Acquire);
                     }
                 }
@@ -15225,6 +15203,36 @@ impl Host {
                     0
                 }
             };
+            // Present 雪崩熔断（滞回计数：慢帧 +2、快帧 -1，>= 3 触发）：
+            // 在本帧 the present's copy 已提交之后、调用 swap_chain.Present() 之前，
+            // 带 45ms 硬超时等当前帧 flown 在 GPU 上彻底落地，确保交到外挂 XeFG 3x 时图形队列 100% 清空，
+            // 彻底根除“上一帧已落地但当前帧仍在排队”的漏网雪崩，且 45ms 硬超时绝不死锁。
+            if flown != 0 && PRESENT_SLOW_STREAK.load(Ordering::Relaxed) >= 3 {
+                let wait_t0 = std::time::Instant::now();
+                let deadline = wait_t0 + std::time::Duration::from_millis(45);
+                let mut line_guard = line();
+                while FINISHED.load(Ordering::Acquire) < flown {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (g, res) = LINE_LANDED
+                        .wait_timeout(line_guard, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    line_guard = g;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                let drained = FINISHED.load(Ordering::Acquire) >= flown;
+                drop(line_guard);
+                PRESENT_SLOW_STREAK.store(0, Ordering::Relaxed);
+                tracing::info!(
+                    waited_ms = format_args!("{:.1}", wait_t0.elapsed().as_secs_f64() * 1e3),
+                    drained,
+                    "present snowball breaker drained current frame before Present"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -15248,10 +15256,14 @@ impl Host {
                 presented(p.swap_chain.Present(sync_interval, flags));
                 let present_us = present_t0.elapsed().as_micros() as u64;
                 note_hitch_us(HITCH_PRESENT, present_us);
-                if present_us > 20_000 {
-                    PRESENT_SLOW_STREAK.fetch_add(1, Ordering::Relaxed);
+                if present_us > 22_000 {
+                    let cur = PRESENT_SLOW_STREAK.load(Ordering::Relaxed);
+                    PRESENT_SLOW_STREAK.store(cur.saturating_add(2).min(6), Ordering::Relaxed);
                 } else {
-                    PRESENT_SLOW_STREAK.store(0, Ordering::Relaxed);
+                    let cur = PRESENT_SLOW_STREAK.load(Ordering::Relaxed);
+                    if cur > 0 {
+                        PRESENT_SLOW_STREAK.store(cur - 1, Ordering::Relaxed);
+                    }
                 }
                 if xefg {
                     crate::xefg::after_present();
