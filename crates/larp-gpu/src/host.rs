@@ -1636,6 +1636,8 @@ pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 连续慢 Present（>20ms）帧计数，用于触发带 45ms 超时兜底的图形队列排空，斩断外挂 XeFG 3x 的 present_ms 正反馈递增。
+static PRESENT_SLOW_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
@@ -15058,7 +15060,8 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 // 可选的在途 Present 帧数上限（LARP_PRESENT_MAX_INFLIGHT=1..4），
-                // 防止 VODKA 无上限向图形队列堆积在途帧，避免与外挂帧生成（OptiScaler XeFG 3x）抢占队列引发雪崩。
+                // 并带有 Present 雪崩熔断：当连续 2 帧 Present 耗时 > 20ms 时，临时收紧为 1 帧在途
+                // （带 45ms 硬超时兜底，绝不死锁），强行排空图形队列、打断外挂 XeFG 3x 的 present_ms 正反馈递增。
                 static MAX_INFLIGHT: OnceLock<Option<usize>> = OnceLock::new();
                 let max_inflight = *MAX_INFLIGHT.get_or_init(|| {
                     std::env::var("LARP_PRESENT_MAX_INFLIGHT")
@@ -15067,7 +15070,9 @@ impl Host {
                         .filter(|&n| n >= 1)
                 });
                 let mut finished = FINISHED.load(Ordering::Acquire);
-                if let Some(limit) = max_inflight {
+                if let Some(base_limit) = max_inflight {
+                    let breaker = PRESENT_SLOW_STREAK.load(Ordering::Relaxed) >= 2;
+                    let limit = if breaker { 1 } else { base_limit };
                     let mut pending: Vec<u64> = p
                         .ahead
                         .iter()
@@ -15076,7 +15081,27 @@ impl Host {
                     if pending.len() >= limit {
                         pending.sort_unstable();
                         let target = pending[pending.len() - limit];
-                        relay_wait(10, |_| FINISHED.load(Ordering::Acquire) >= target);
+                        if breaker {
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(45);
+                            let mut line_guard = line();
+                            while FINISHED.load(Ordering::Acquire) < target {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let (g, res) = LINE_LANDED
+                                    .wait_timeout(line_guard, deadline - now)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                line_guard = g;
+                                if res.timed_out() {
+                                    break;
+                                }
+                            }
+                            drop(line_guard);
+                            PRESENT_SLOW_STREAK.store(0, Ordering::Relaxed);
+                        } else {
+                            relay_wait(10, |_| FINISHED.load(Ordering::Acquire) >= target);
+                        }
                         finished = FINISHED.load(Ordering::Acquire);
                     }
                 }
@@ -15221,7 +15246,13 @@ impl Host {
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
-                note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                let present_us = present_t0.elapsed().as_micros() as u64;
+                note_hitch_us(HITCH_PRESENT, present_us);
+                if present_us > 20_000 {
+                    PRESENT_SLOW_STREAK.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    PRESENT_SLOW_STREAK.store(0, Ordering::Relaxed);
+                }
                 if xefg {
                     crate::xefg::after_present();
                 }
