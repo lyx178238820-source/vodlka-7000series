@@ -1636,8 +1636,9 @@ pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 连续慢 Present（>20ms）帧计数，用于触发带 45ms 超时兜底的图形队列排空，斩断外挂 XeFG 3x 的 present_ms 正反馈递增。
-static PRESENT_SLOW_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 最近 8 帧慢 Present（>22ms）滑动位图，任意 8 帧内出现 >= 2 次慢 Present 即触发 45ms 超时排空熔断，
+/// 彻底覆盖连续慢帧及 2x/3x/4x/6x 各种“1 慢 + N 快”周期性雪崩，同时避免单帧偶发抖动误触。
+static PRESENT_SLOW_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
@@ -15203,11 +15204,12 @@ impl Host {
                     0
                 }
             };
-            // Present 雪崩熔断（滞回计数：慢帧 +2、快帧 -1，>= 3 触发）：
+            // Present 雪崩熔断（8 帧滑动位图窗口：任意 8 帧内出现 >= 2 次 present > 22ms 即触发）：
             // 在本帧 the present's copy 已提交之后、调用 swap_chain.Present() 之前，
-            // 带 45ms 硬超时等当前帧 flown 在 GPU 上彻底落地，确保交到外挂 XeFG 3x 时图形队列 100% 清空，
-            // 彻底根除“上一帧已落地但当前帧仍在排队”的漏网雪崩，且 45ms 硬超时绝不死锁。
-            if flown != 0 && PRESENT_SLOW_STREAK.load(Ordering::Relaxed) >= 3 {
+            // 带 45ms 硬超时等当前帧 flown 在 GPU 上彻底落地，确保交到外挂 XeFG 时图形队列 100% 清空，
+            // 覆盖连续慢帧及 2x/3x/4x/6x 各类“1 慢 + N 快”交替雪崩，且 45ms 硬超时绝不死锁。
+            let slow_mask = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
+            if flown != 0 && slow_mask.count_ones() >= 2 {
                 let wait_t0 = std::time::Instant::now();
                 let deadline = wait_t0 + std::time::Duration::from_millis(45);
                 let mut line_guard = line();
@@ -15226,10 +15228,11 @@ impl Host {
                 }
                 let drained = FINISHED.load(Ordering::Acquire) >= flown;
                 drop(line_guard);
-                PRESENT_SLOW_STREAK.store(0, Ordering::Relaxed);
+                PRESENT_SLOW_MASK.store(0, Ordering::Relaxed);
                 tracing::info!(
                     waited_ms = format_args!("{:.1}", wait_t0.elapsed().as_secs_f64() * 1e3),
                     drained,
+                    slow_mask = format_args!("0b{:08b}", slow_mask),
                     "present snowball breaker drained current frame before Present"
                 );
             }
@@ -15256,15 +15259,9 @@ impl Host {
                 presented(p.swap_chain.Present(sync_interval, flags));
                 let present_us = present_t0.elapsed().as_micros() as u64;
                 note_hitch_us(HITCH_PRESENT, present_us);
-                if present_us > 22_000 {
-                    let cur = PRESENT_SLOW_STREAK.load(Ordering::Relaxed);
-                    PRESENT_SLOW_STREAK.store(cur.saturating_add(2).min(6), Ordering::Relaxed);
-                } else {
-                    let cur = PRESENT_SLOW_STREAK.load(Ordering::Relaxed);
-                    if cur > 0 {
-                        PRESENT_SLOW_STREAK.store(cur - 1, Ordering::Relaxed);
-                    }
-                }
+                let prev = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
+                let next = (prev << 1) | u8::from(present_us > 22_000);
+                PRESENT_SLOW_MASK.store(next, Ordering::Relaxed);
                 if xefg {
                     crate::xefg::after_present();
                 }
