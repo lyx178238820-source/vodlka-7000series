@@ -53,6 +53,8 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // The wait after ray-tracing structure builds (`crate::rt`): recording only.
+    "LARP_RT_SCOPED_BARRIERS",
     "LARP_MESH_DRAIN",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
