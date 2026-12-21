@@ -13,8 +13,8 @@ use anyhow::{Result, bail};
 use larp_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -186,6 +186,49 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
                 return Ok(p.cast());
             }
         }
+    }
+    // 先快速尝试邻近 1 GiB，若命中则零扫描开销返回；否则用 VirtualQuery 扫描 ±1.875 GiB 全部 MEM_FREE 区域
+    // （如 ASLR 落在 0x200..0x300 低地址区且 1 GiB 内被大块保留区占满时仍可找到空闲页）。
+    const MAX_REL32_SPAN: usize = 0x7800_0000;
+    let lo = base.saturating_sub(MAX_REL32_SPAN) & !(GRANULE - 1);
+    let hi = (base + size).saturating_add(MAX_REL32_SPAN);
+    let mut cursor = lo;
+    while cursor < hi {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                cursor as *const c_void,
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            cursor = cursor.saturating_add(GRANULE);
+            continue;
+        }
+        let region_start = info.BaseAddress as usize;
+        let region_end = region_start.saturating_add(info.RegionSize);
+        if info.State == MEM_FREE {
+            let aligned_start = region_start.max(lo).next_multiple_of(GRANULE);
+            let limit_end = region_end.min(hi);
+            if aligned_start.saturating_add(len) <= limit_end {
+                let p = unsafe {
+                    VirtualAlloc(
+                        aligned_start as *const c_void,
+                        len,
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_READWRITE,
+                    )
+                };
+                if !p.is_null() {
+                    return Ok(p.cast());
+                }
+            }
+        }
+        if region_end <= cursor {
+            break;
+        }
+        cursor = region_end;
     }
     bail!("no free page near the image")
 }
