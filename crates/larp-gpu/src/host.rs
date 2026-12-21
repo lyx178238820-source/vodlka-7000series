@@ -1636,8 +1636,8 @@ pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 最近 8 帧慢 Present（>22ms）滑动位图，任意 8 帧内出现 >= 2 次慢 Present 即触发 45ms 超时排空熔断，
-/// 彻底覆盖连续慢帧及 2x/3x/4x/6x 各种“1 慢 + N 快”周期性雪崩，同时避免单帧偶发抖动误触。
+/// 最近 8 帧慢 Present（>55ms）滑动位图，任意 8 帧内出现 >= 2 次慢 Present 即触发 15ms 超时排空熔断，
+/// 彻底覆盖连续慢帧及 2x/3x/4x/6x 各种“1 慢 + N 快”周期性雪崩，同时避免重度场景误触。
 static PRESENT_SLOW_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[inline]
@@ -15211,7 +15211,7 @@ impl Host {
             let slow_mask = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
             if flown != 0 && slow_mask.count_ones() >= 2 {
                 let wait_t0 = std::time::Instant::now();
-                let deadline = wait_t0 + std::time::Duration::from_millis(45);
+                let deadline = wait_t0 + std::time::Duration::from_millis(15);
                 let mut line_guard = line();
                 while FINISHED.load(Ordering::Acquire) < flown {
                     let now = std::time::Instant::now();
@@ -15260,7 +15260,7 @@ impl Host {
                 let present_us = present_t0.elapsed().as_micros() as u64;
                 note_hitch_us(HITCH_PRESENT, present_us);
                 let prev = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
-                let next = (prev << 1) | u8::from(present_us > 22_000);
+                let next = (prev << 1) | u8::from(present_us > 55_000);
                 PRESENT_SLOW_MASK.store(next, Ordering::Relaxed);
                 if xefg {
                     crate::xefg::after_present();

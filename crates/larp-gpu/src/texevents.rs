@@ -453,9 +453,9 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
-    /// The texture and its bytes on the card, once made; `None` inside:
-    /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// The texture, its bytes on the card, and its realized host description,
+    /// once made; `None` inside: the host had no memory for it.
+    made: OnceLock<Option<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -479,7 +479,7 @@ pub(crate) struct Hosted {
     /// `made` takes it: locked while it is made, so a drain that asks for
     /// the texture meanwhile waits for that making, not makes another
     /// ([`Hosted::make_early`], [`Hosted::texture`]).
-    early: Early<(ID3D12Resource, u64)>,
+    early: Early<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)>,
     /// Where making it early stands, for [`UNDRAINED`].
     early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
@@ -735,6 +735,8 @@ impl Hosted {
     /// (LarpCity PR #5691: heap compaction.)
     pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        // SAFETY: a live resource.
+        let desc = unsafe { texture.GetDesc() };
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];
@@ -742,7 +744,7 @@ impl Hosted {
         sized[1].fetch_add(bytes, Relaxed);
         MADE[self.kind].fetch_add(1, Relaxed);
         let made = OnceLock::new();
-        let _ = made.set(Some((texture, bytes)));
+        let _ = made.set(Some((texture, bytes, desc)));
         Arc::new(Hosted {
             desc: self.desc,
             title: self.title,
@@ -792,10 +794,11 @@ impl Hosted {
         self.present.swap(present, Relaxed)
     }
 
-    /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+    /// The texture and its realized host description, made now if none needed
+    /// it before (`by`: who asks; one that asks while another makes it waits
+    /// for that one's). `None`: the host had no memory for it, and has none at
+    /// any later ask.
+    pub(crate) fn texture_with_desc(&self, by: Maker) -> Option<(&ID3D12Resource, &D3D12_RESOURCE_DESC)> {
         self.made
             .get_or_init(|| {
                 // One made early is taken; one being made early is waited
@@ -810,7 +813,14 @@ impl Hosted {
                 made
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _, desc)| (texture, desc))
+    }
+
+    /// The texture, made now if none needed it before (`by`: who asks; one
+    /// that asks while another makes it waits for that one's). `None`:
+    /// the host had no memory for it, and has none at any later ask.
+    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.texture_with_desc(by).map(|(texture, _)| texture)
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -845,7 +855,7 @@ impl Hosted {
         self.early_state.drained(&UNDRAINED);
     }
 
-    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64, D3D12_RESOURCE_DESC)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
         // SAFETY: a live resource. Its allocation size was already returned by the allocator.
@@ -873,17 +883,17 @@ impl Hosted {
         // For the heaps' compaction (`crate::mips` `compact`).
         // (LarpCity PR #5691.)
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
-        Some((texture, bytes))
+        Some((texture, bytes, made))
     }
 
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
-        self.made.get()?.as_ref().map(|(texture, _)| texture)
+        self.made.get()?.as_ref().map(|(texture, _, _)| texture)
     }
 
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
-        self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+        self.made.get()?.as_ref().map(|(_, bytes, _)| *bytes)
     }
 
     /// The host had no memory for it (it never will).
@@ -933,7 +943,7 @@ impl Drop for Hosted {
         // (One made early that `made` never took is retired as made.)
         let early = self.early.close();
         // (One that left before any needed it was never made.)
-        let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
+        let Some((texture, bytes, _)) = self.made.take().flatten().or(early) else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
@@ -1121,6 +1131,10 @@ mod shown {
             old
         }
 
+        pub(super) fn get_mut(&mut self, handle: &u64) -> Option<&mut V> {
+            self.map.get_mut(handle)
+        }
+
         /// Moves the entry of `handle`, if there is one, into `to`, as
         /// `made` of it. The bucket never reads 0 meanwhile, as it would
         /// between a removal and an insertion: a slot torn down at that
@@ -1220,7 +1234,7 @@ struct Registry {
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: crate::host::FastMap<u64, u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
@@ -1230,7 +1244,7 @@ struct Registry {
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    waiting: crate::host::FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -1250,17 +1264,41 @@ impl Registry {
     /// [`forget_shown`] from taking it for absent meanwhile.
     fn show(&mut self, claim: &shown::Claim<'_>, view: &View, found: &Found) {
         let handle = claim.handle();
+        if let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) {
+            if !self.lingering.is_empty() {
+                self.lingering.remove(&handle);
+            }
+            let at = address(desc);
+            let key = crate::resource::placed_desc_key(resource);
+            let mut words = [0; 10];
+            words.copy_from_slice(&desc[..10]);
+            if let Some(shown) = self.by_handle.get_mut(&handle)
+                && shown.address == at
+            {
+                shown.key = key;
+                shown.view = words;
+                let slots = self.by_address.entry(at).or_default();
+                if let Some((_, existing)) = slots.iter_mut().find(|(h, _)| *h == handle) {
+                    if !Arc::ptr_eq(existing, hosted) {
+                        *existing = hosted.clone();
+                    }
+                } else {
+                    slots.push((handle, hosted.clone()));
+                }
+                return;
+            }
+            self.forget_slot(handle);
+            self.by_handle.insert(handle, Shown { address: at, key, view: words });
+            self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+            return;
+        }
         self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
-        let at = address(desc);
-        let mut words = [0; 10];
-        words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
-        self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if !self.lingering.is_empty() {
+            self.lingering.remove(&handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
@@ -2885,7 +2923,11 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let new = match &texture.texture {
+            Ok((hosted, _)) => Some(hosted.clone()),
+            Err(_) => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
+        };
+        let Some(new) = new else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {

@@ -112,11 +112,18 @@ pub(crate) struct Mirror {
     buffers: Box<[AtomicU64]>,
 }
 
+fn parse_opt_in_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| parse_opt_in_default_on(std::env::var("LARP_OPT_VIEW_MIRROR").ok().as_deref()))
             .then(|| {
                 Box::new(Self {
                     strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
@@ -262,4 +269,22 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
         WAKE.notify_one();
     }
     drop(overflow);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_opt_in_default_on;
+
+    #[test]
+    fn view_mirror_defaults_on_and_opts_out() {
+        assert!(parse_opt_in_default_on(None));
+        assert!(parse_opt_in_default_on(Some("")));
+        assert!(parse_opt_in_default_on(Some("1")));
+        assert!(parse_opt_in_default_on(Some("on")));
+        assert!(parse_opt_in_default_on(Some("true")));
+        assert!(!parse_opt_in_default_on(Some("0")));
+        assert!(!parse_opt_in_default_on(Some("off")));
+        assert!(!parse_opt_in_default_on(Some("FALSE")));
+        assert!(!parse_opt_in_default_on(Some(" no ")));
+    }
 }

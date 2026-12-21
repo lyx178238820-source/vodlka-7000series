@@ -175,6 +175,21 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+fn parse_fast_place(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `texture` first tries placing inside existing D3D12MA blocks
+/// (`grow = 2`) without touching `cardmem::may_grow` (`LARP_TEXHEAP_FAST_PLACE`,
+/// default on; `0`/`off`/`false`/`no` calls `may_grow` first).
+fn fast_place_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_fast_place(std::env::var("LARP_TEXHEAP_FAST_PLACE").ok().as_deref()))
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -188,22 +203,58 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(allocator.block);
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.raw,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+    // Fast path (`grow = 2`): try placing in existing pool blocks without
+    // touching `cardmem::may_grow` / `D3D12MA::GetBudget` locks.
+    let mut made = if fast_place_enabled() {
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                2,
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
+    } else {
+        let grow = crate::cardmem::may_grow(allocator.block);
+        // SAFETY: as above.
+        unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
     };
+    if fast_place_enabled() && (made.is_err() || texture.is_null()) {
+        let grow = crate::cardmem::may_grow(allocator.block);
+        // SAFETY: as above; retry with full growth policy (including 4K/64K fallback).
+        made = unsafe {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        };
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -505,5 +556,18 @@ mod tests {
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    }
+
+    #[test]
+    fn fast_place_env_parsing() {
+        assert!(super::parse_fast_place(None));
+        assert!(super::parse_fast_place(Some("1")));
+        assert!(super::parse_fast_place(Some("on")));
+        assert!(super::parse_fast_place(Some("true")));
+        assert!(!super::parse_fast_place(Some("0")));
+        assert!(!super::parse_fast_place(Some("off")));
+        assert!(!super::parse_fast_place(Some("false")));
+        assert!(!super::parse_fast_place(Some("no")));
+        assert!(!super::parse_fast_place(Some(" OFF ")));
     }
 }
