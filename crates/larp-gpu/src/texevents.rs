@@ -1538,6 +1538,12 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
+pub(crate) fn configured_worker_count() -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
+    texevent_threads_for(logical, raw.as_deref())
+}
+
 fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
     if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
         return n.clamp(1, 8);
@@ -3234,16 +3240,25 @@ pub(crate) fn record_as_made(handle: u64) {
     }
 }
 
-/// After the drain made the due slot at `handle` again: one still due was
-/// not made (no shader-visible heap has the handle: every other making
-/// ends the hold), and the hold is given up.
-pub(crate) fn tried(handle: u64) {
+/// After the drain made the due slots again: any still due was not made
+/// (no shader-visible heap has the handle: every other making ends the hold),
+/// and the hold is given up under a single [`HELD`] lock acquisition.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() || HOLDING.load(Relaxed) == 0 {
+        return;
+    }
     let mut held = held();
-    if held.get(&handle).is_some_and(|h| h.due)
-        && let Some(h) = held.remove(&handle)
-    {
-        HOLDING.fetch_sub(1, Relaxed);
-        h.given_up(GAVE_UP_NOT_MADE);
+    let mut removed = 0u64;
+    for &handle in handles {
+        if held.get(&handle).is_some_and(|h| h.due)
+            && let Some(h) = held.remove(&handle)
+        {
+            removed += 1;
+            h.given_up(GAVE_UP_NOT_MADE);
+        }
+    }
+    if removed > 0 {
+        HOLDING.fetch_sub(removed, Relaxed);
     }
 }
 
@@ -3498,36 +3513,40 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Batched counterpart for drains that sent copies for `shows` ahead of their
+/// submission's lists: promotes all waiting entries under a single registry
+/// lock acquisition, then notifies `descriptor::stage::changed` after releasing
+/// the lock.
+pub(crate) fn handle_sent_batch(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    let mut made = Vec::new();
+    with_registry(|r| {
+        for (handle, hosted) in shows {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+            }
+            // (The handle's entry leaves only at its release, which takes
+            // those waiting with it.)
+            let Some(shown) = r.entries.get_mut(handle) else {
+                entry.hosted.leave();
+                continue;
+            };
+            std::mem::replace(shown, entry).hosted.leave();
+            add(HANDLE_SENT, 1);
+            made.push(*handle);
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
     });
-    if made {
+    for handle in made {
         told(handle);
     }
 }

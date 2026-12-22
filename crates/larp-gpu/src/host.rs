@@ -8132,26 +8132,68 @@ impl Host {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+            if remake_parallel_enabled() && due.len() >= REMAKE_WIDE_MIN {
+                let chunk_size = (due.len() / 7).max(16);
+                let chunks: Vec<Vec<u64>> = due.chunks(chunk_size).map(|c| c.to_vec()).collect();
+                crate::shadow::wide_for_each(chunks, |chunk| {
+                    for handle in chunk {
+                        crate::descriptor::mirror_now(handle);
+                    }
+                });
+            } else {
+                for &handle in &due {
+                    crate::descriptor::mirror_now(handle);
+                }
             }
+            crate::texevents::tried_batch(&due);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
-            // (A slot shows only a texture that was made.)
-            if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
-            {
-                crate::slotfree::nulled(
-                    handle,
-                    false,
-                    || "a released texture of the registry".to_string(),
-                    || "by the end of a linger".to_string(),
-                );
-                crate::texevents::nulled();
+        let over = crate::texevents::lingered(finished());
+        if !over.is_empty() {
+            if remake_parallel_enabled() && over.len() >= REMAKE_WIDE_MIN {
+                let chunk_size = (over.len() / 5).max(32);
+                let mut iter = over.into_iter();
+                let mut chunks: Vec<Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>> = Vec::new();
+                loop {
+                    let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    chunks.push(chunk);
+                }
+                crate::shadow::wide_for_each(chunks, |chunk| {
+                    for (handle, hosted) in chunk {
+                        // (A slot shows only a texture that was made.)
+                        if let Some(texture) = hosted.made()
+                            && crate::descriptor::unmake_shown(handle, texture)
+                        {
+                            crate::slotfree::nulled(
+                                handle,
+                                false,
+                                || "a released texture of the registry".to_string(),
+                                || "by the end of a linger".to_string(),
+                            );
+                            crate::texevents::nulled();
+                        }
+                    }
+                });
+            } else {
+                for (handle, hosted) in over {
+                    // (A slot shows only a texture that was made.)
+                    if let Some(texture) = hosted.made()
+                        && crate::descriptor::unmake_shown(handle, texture)
+                    {
+                        crate::slotfree::nulled(
+                            handle,
+                            false,
+                            || "a released texture of the registry".to_string(),
+                            || "by the end of a linger".to_string(),
+                        );
+                        crate::texevents::nulled();
+                    }
+                }
             }
         }
     }
@@ -8247,13 +8289,7 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
-        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        remake_batch(dedup_handles(drained.mirrors.into_iter().chain(drained.remakes)));
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -8382,6 +8418,43 @@ impl Host {
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
+                    let wave_batch = detile_wave_batch_enabled();
+                    let mut gpu_outputs: Vec<&ID3D12Resource> = Vec::new();
+                    let gpu_bound = if wave_batch {
+                        for rop in &*wave_ops {
+                            if let ResolvedOp::GpuUpload { op_idx, .. } = *rop
+                                && let Op::GpuUpload { prepared, .. } = &ops[op_idx]
+                                && gpu_outputs.iter().all(|r| r.as_raw() != prepared.output.as_raw())
+                            {
+                                gpu_outputs.push(&prepared.output);
+                            }
+                        }
+                        let bound = !gpu_outputs.is_empty() && crate::detile_gpu::bind_pass(&list);
+                        if bound {
+                            let to_uav: Vec<D3D12_RESOURCE_BARRIER> = gpu_outputs
+                                .iter()
+                                .map(|r| transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                                .collect();
+                            list.ResourceBarrier(&to_uav);
+                            for rop in &*wave_ops {
+                                if let ResolvedOp::GpuUpload { op_idx, .. } = *rop
+                                    && let Op::GpuUpload { prepared, .. } = &ops[op_idx]
+                                {
+                                    // SAFETY: the list is open, detile pass is bound, output is in UAV,
+                                    // and buffers/gpu_holds retain prepared resources through submission.
+                                    crate::detile_gpu::dispatch_only(&list, prepared);
+                                }
+                            }
+                            let to_src: Vec<D3D12_RESOURCE_BARRIER> = gpu_outputs
+                                .iter()
+                                .map(|r| transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                                .collect();
+                            list.ResourceBarrier(&to_src);
+                        }
+                        bound
+                    } else {
+                        false
+                    };
                     for rop in wave_ops.drain(..) {
                         match rop {
                             ResolvedOp::Upload { op_idx, into } => {
@@ -8403,9 +8476,14 @@ impl Host {
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                    // SAFETY: the list is open and buffers/gpu_holds retain
-                                    // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
+                                    if wave_batch && !gpu_bound {
+                                        continue;
+                                    }
+                                    if !wave_batch {
+                                        // SAFETY: the list is open and buffers/gpu_holds retain
+                                        // prepared resources through submission.
+                                        crate::detile_gpu::record(&list, prepared);
+                                    }
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8417,13 +8495,15 @@ impl Host {
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
+                                    if !wave_batch {
+                                        // The arena can hold another mip in this list or a
+                                        // later submission; each segment starts in common.
+                                        list.ResourceBarrier(&[transition(
+                                            &prepared.output,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_COMMON,
+                                        )]);
+                                    }
                                 }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
@@ -8444,6 +8524,15 @@ impl Host {
                                 }
                             }
                         }
+                    }
+                    if gpu_bound {
+                        // The arena can hold another mip in a later wave or
+                        // submission; each segment starts in common.
+                        let to_common: Vec<D3D12_RESOURCE_BARRIER> = gpu_outputs
+                            .iter()
+                            .map(|r| transition(r, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
+                            .collect();
+                        list.ResourceBarrier(&to_common);
                     }
                 };
                 for rop in resolved {
@@ -8516,18 +8605,20 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`). When coalesced,
-            // notify once `ExecuteCommandLists` has submitted the batch.
-            if let Some(batch) = coalesce.as_deref_mut() {
-                batch.mips_sent.push(*handle);
-            } else {
+        }
+        // One exchanged with no drain's copies behind it waited behind
+        // the handle's entry: it is the entry from here on, before the
+        // handle's slots are made again below.
+        crate::texevents::handle_sent_batch(&shows);
+        // A loaded handle's upload is on the queue ahead of anything
+        // sent from here on (`crate::mips::level_image`). When coalesced,
+        // notify once `ExecuteCommandLists` has submitted the batch.
+        if let Some(batch) = coalesce.as_mut() {
+            batch.mips_sent.extend(shows.iter().map(|(handle, _)| *handle));
+        } else {
+            for (handle, _) in &shows {
                 crate::mips::sent(*handle);
             }
         }
@@ -8546,10 +8637,7 @@ impl Host {
         let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
             gpu_holds,
             |(buffer, _)| buffer.as_raw() as usize,
-            |(buffer, _)| {
-                // SAFETY: live D3D12 buffer resource.
-                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-            },
+            |_| 0,
         );
         for hold in gpu_holds {
             retire(hold);
@@ -8559,9 +8647,7 @@ impl Host {
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        remake_batch(slots);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -17850,6 +17936,65 @@ fn dedup_buffers_by_key<T>(
     (unique, total_bytes)
 }
 
+const REMAKE_WIDE_MIN: usize = 64;
+
+fn parse_detile_wave_batch(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `mips_send` binds the GPU detile pass once per wave and batches
+/// `COMMON -> UAV -> COPY_SOURCE -> COMMON` barriers (`LARP_DETILE_WAVE_BATCH`,
+/// default on; `0`/`off`/`false`/`no` runs `detile_gpu::record` per op).
+fn detile_wave_batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_detile_wave_batch(std::env::var("LARP_DETILE_WAVE_BATCH").ok().as_deref()))
+}
+
+fn parse_remake_parallel(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether large batches of due mirrors, lingered unmakes, and drain remakes
+/// fan out via `shadow::wide_for_each` (`LARP_REMAKE_PARALLEL`, default on;
+/// `0`/`off`/`false`/`no` runs sequentially on the submitting thread).
+fn remake_parallel_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_remake_parallel(std::env::var("LARP_REMAKE_PARALLEL").ok().as_deref()))
+}
+
+fn dedup_handles(iter: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut seen = FastSet::default();
+    let mut out = Vec::new();
+    for handle in iter {
+        if seen.insert(handle) {
+            out.push(handle);
+        }
+    }
+    out
+}
+
+fn remake_batch(handles: Vec<u64>) {
+    if !remake_parallel_enabled() || handles.len() < REMAKE_WIDE_MIN {
+        for handle in handles {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
+        return;
+    }
+    let chunk_size = (handles.len() / 5).max(32);
+    let chunks: Vec<Vec<u64>> = handles.chunks(chunk_size).map(|c| c.to_vec()).collect();
+    crate::shadow::wide_for_each(chunks, |chunk| {
+        for handle in chunk {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
+    });
+}
+
 /// Retires each distinct upload `ID3D12Resource` once, by raw COM pointer:
 /// uploads share arena buffers, and retiring the same buffer twice would
 /// count its `GetDesc().Width` twice for the reaper budget and drop it
@@ -17895,5 +18040,26 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn dedup_handles_removes_duplicates_preserving_order() {
+        assert_eq!(
+            super::dedup_handles([30u64, 10, 30, 20, 10, 40, 20]),
+            vec![30, 10, 20, 40]
+        );
+        assert!(super::dedup_handles([]).is_empty());
+    }
+
+    #[test]
+    fn detile_and_remake_switches_default_on_and_opt_out() {
+        for raw in [None, Some("1"), Some("on"), Some("true")] {
+            assert!(super::parse_detile_wave_batch(raw));
+            assert!(super::parse_remake_parallel(raw));
+        }
+        for raw in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
+            assert!(!super::parse_detile_wave_batch(raw));
+            assert!(!super::parse_remake_parallel(raw));
+        }
     }
 }

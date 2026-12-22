@@ -135,6 +135,28 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
+/// Larger chunk on GPUs with >= [`LARGE_CARD_FOR_BLOCKS`] VRAM to cut
+/// `UpdateTileMappings` churn inside structure blocks.
+const LARGE_BLOCK_CHUNK: u64 = 256 << 10;
+const LARGE_CARD_FOR_BLOCKS: u64 = 10 << 30;
+
+fn parse_rt_large_blocks(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether GPUs with >= 10 GiB VRAM use 256 KiB reserved structure block
+/// chunks (`LARP_RT_LARGE_BLOCKS`, default on; `0`/`off`/`false`/`no` keeps 64 KiB).
+fn rt_large_blocks_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_large_blocks(std::env::var("LARP_RT_LARGE_BLOCKS").ok().as_deref()))
+}
+
+fn block_chunk_for(dedicated: u64) -> u64 {
+    if dedicated >= LARGE_CARD_FOR_BLOCKS { LARGE_BLOCK_CHUNK } else { BLOCK_CHUNK }
+}
 
 /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
 /// ([`Range`]), read only.
@@ -1940,7 +1962,12 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
-        let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };
+        let chunk = if rt_large_blocks_enabled() {
+            block_chunk_for(host().map_or(0, |h| h.adapter_memory()))
+        } else {
+            BLOCK_CHUNK
+        };
+        let sparse = if reserved { Sparse::new(size, chunk, STATE, Class::Structures) } else { None };
         let made = match sparse {
             Some(s) => {
                 crate::host::note_buffer(what, s.resource(), size);
@@ -2576,6 +2603,54 @@ struct Job {
     sources: Vec<Source>,
 }
 
+struct SpanCache<T> {
+    seq: u64,
+    entries: [Option<(T, u64, u64, u64)>; 4],
+    next: usize,
+}
+
+impl<T> Default for SpanCache<T> {
+    fn default() -> Self {
+        Self { seq: 0, entries: [None, None, None, None], next: 0 }
+    }
+}
+
+impl<T: Clone> SpanCache<T> {
+    fn get_with(
+        &mut self,
+        seq: u64,
+        at: u64,
+        len: u64,
+        lookup: impl FnOnce(u64, u64) -> Option<(T, u64, u64, u64)>,
+    ) -> Option<T> {
+        if seq != self.seq {
+            self.entries = [None, None, None, None];
+            self.seq = seq;
+        }
+        let end = at.checked_add(len.max(1))?;
+        for entry in self.entries.iter().flatten() {
+            if entry.1 <= at && at < entry.2 && end <= entry.3 {
+                return Some(entry.0.clone());
+            }
+        }
+        let (value, from, until, span_end) = lookup(at, len)?;
+        if until > from {
+            self.entries[self.next] = Some((value.clone(), from, until, span_end));
+            self.next = (self.next + 1) & 3;
+        }
+        Some(value)
+    }
+}
+
+type ShadowCache = SpanCache<Arc<crate::shadow::Shadow>>;
+
+impl ShadowCache {
+    #[inline]
+    fn find(&mut self, at: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
+        self.get_with(crate::shadow::opened(), at, len, crate::shadow::find_with_span)
+    }
+}
+
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
 /// the title's asks for compacted sizes (the descriptions' post-build information) are
 /// answered from the host structures.
@@ -2597,35 +2672,95 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
+    let mut shadows = ShadowCache::default();
     let mut jobs = Vec::new();
-    for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
-            job.posts = posts;
-            size_job(ready, &mut job);
-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
-            // memory requirement for the output acceleration structure is the same as in the
-            // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+    let place_job = |shadows: &mut ShadowCache,
+                     i: usize,
+                     mut job: Job,
+                     standing: Option<u64>,
+                     jobs: &mut Vec<Job>| {
+        let (need, what) = match standing {
+            Some(size) => (size, "an update"),
+            None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+            None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+        };
+        let dest = job.dest;
+        let placement = {
+            let _z = larp_tracy::zone!("rt built: placed", "{need} B top={}", job.top);
+            placed(dest, need, job.top, what)
+        };
+        let Some(placement) = placement else { return };
+        let scratch = {
+            let _z = larp_tracy::zone!("rt built: title_scratch");
+            title_scratch(shadows, dest, scratches[i], &ordered_scratches)
+        };
+        let Some(scratch) = scratch else { return };
+        if let Placement::Block(block, span) = placement {
+            job.block = Some(block);
+            job.span = span.map(|s| (s, need));
+        }
+        job.scratch = Some(scratch);
+        jobs.push(job);
+    };
+    if count < 16 {
+        for i in 0..count {
+            let d = descs as u64 + i * 80;
+            let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+            let posts = post_asks(d);
+            let made = {
+                let _z = larp_tracy::zone!("rt built: job");
+                job(&mut shadows, dest, d + 8)
             };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
-            if let Placement::Block(block, span) = placement {
-                job.block = Some(block);
-                job.span = span.map(|s| (s, need));
+            if let Some(mut job) = made {
+                job.posts = posts;
+                {
+                    let _z = larp_tracy::zone!("rt built: size_job");
+                    size_job(ready, &mut job);
+                }
+                // An update writes where its source stands and needs the source's bytes (D3D12: "the
+                // memory requirement for the output acceleration structure is the same as in the
+                // input"), not a full build's: the title updates a compacted structure in the range
+                // it allocated at the compacted size. An update with no structure to update is made
+                // a full build ([`record_jobs`]) and needs a full build's.
+                let standing = (job.flags & 0x20 != 0)
+                    .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                    .flatten();
+                place_job(&mut shadows, i as usize, job, standing, &mut jobs);
             }
-            job.scratch = Some(scratch);
-            jobs.push(job);
+        }
+    } else {
+        let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let d = descs as u64 + i * 80;
+            let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+            let posts = post_asks(d);
+            let made = {
+                let _z = larp_tracy::zone!("rt built: job");
+                job(&mut shadows, dest, d + 8)
+            };
+            if let Some(mut job) = made {
+                job.posts = posts;
+                parsed.push((i as usize, job));
+            }
+        }
+        size_jobs(ready, &mut parsed);
+        let has_updates = parsed.iter().any(|(_, j)| j.flags & 0x20 != 0);
+        let standings: Vec<Option<u64>> = if has_updates {
+            let m = map_read();
+            parsed
+                .iter()
+                .map(|(_, job)| {
+                    (job.flags & 0x20 != 0)
+                        .then(|| m.as_ref().and_then(|m| m.get(&job.dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                        .flatten()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (pos, (i, job)) in parsed.into_iter().enumerate() {
+            let standing = standings.get(pos).copied().flatten();
+            place_job(&mut shadows, i, job, standing, &mut jobs);
         }
     }
     record(list, jobs, false);
@@ -2642,7 +2777,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(shadows: &mut ShadowCache, dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2651,7 +2786,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if at == 0 {
         return refuse(C_SCRATCH_NONE);
     }
-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+    let Some(copy) = shadows.find(at, 1).filter(|c| c.owned()) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -2751,6 +2886,42 @@ fn answer_off(list: usize, count: u64, descs: u64) {
     }
 }
 
+fn size_jobs(ready: &'static Ready, parsed: &mut Vec<(usize, Job)>) {
+    if parsed.len() >= 16 {
+        let chunk_size = (parsed.len() / 5).max(4);
+        let mut work: Vec<(usize, Vec<(usize, Job)>)> = Vec::new();
+        let mut rest = std::mem::take(parsed);
+        let mut idx = 0usize;
+        while !rest.is_empty() {
+            let take = chunk_size.min(rest.len());
+            let tail = rest.split_off(take);
+            work.push((idx, rest));
+            rest = tail;
+            idx += 1;
+        }
+        let slots: Arc<Vec<Mutex<Option<Vec<(usize, Job)>>>>> =
+            Arc::new((0..work.len()).map(|_| Mutex::new(None)).collect());
+        let slots_out = slots.clone();
+        crate::shadow::wide_for_each(work, move |(slot, mut chunk)| {
+            let _z = larp_tracy::zone!("rt built: size_job");
+            for (_, job) in &mut chunk {
+                size_job(ready, job);
+            }
+            *slots_out[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk);
+        });
+        for slot in slots.iter() {
+            if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                parsed.extend(chunk);
+            }
+        }
+    } else {
+        let _z = larp_tracy::zone!("rt built: size_job");
+        for (_, job) in parsed.iter_mut() {
+            size_job(ready, job);
+        }
+    }
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
@@ -2763,7 +2934,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
-    let mut jobs = Vec::new();
+    let mut shadows = ShadowCache::default();
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
         .filter_map(|i| {
@@ -2775,16 +2946,25 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(dests.len());
+    let fast_build = rehydrate_fast_build();
     for (i, d, dest) in dests {
+        if let Some(mut job) = job(&mut shadows, dest, d + 8) {
+            job.flags &= !0x20;
+            if fast_build {
+                job.flags = apply_rehydrate_fast_build(job.top, job.flags);
+            }
+            parsed.push((i as usize, job));
+        }
+    }
+    size_jobs(ready, &mut parsed);
+    let mut jobs = Vec::with_capacity(parsed.len());
+    for (i, job) in parsed {
+        #[cfg(feature = "diagnostics")]
+        leaf_flags(&job, descs as u64 + (i as u64) * 48, cpu as u64, i as u64);
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !0x20;
-            size_job(ready, &mut job);
-            #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
-            jobs.push(job);
-        }
+        jobs.push(job);
     }
     record(list, jobs, true);
 }
@@ -3009,7 +3189,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(shadows: &mut ShadowCache, dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         map().as_mut().and_then(|m| gone(m, dest));
@@ -3046,7 +3226,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     if top {
         // 64-byte instance descriptions in title memory.
         let len = u64::from(count) * 64;
-        let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
+        let Some(copy) = shadows.find(at, len).filter(|c| c.left(at) >= len) else {
             return refuse(Refusal::NoCopy);
         };
         let gpu = copy.gpu(at);
@@ -3071,7 +3251,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(shadows, at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -3102,6 +3282,13 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
+    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
+        let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        return;
+    }
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
         geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
@@ -3112,7 +3299,6 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -3292,6 +3478,29 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
+/// Build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
+/// by default; set `LARP_RT_REHYDRATE_FAST_BUILD=0/off/false/no` to disable.
+fn parse_rehydrate_fast_build(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn rehydrate_fast_build() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rehydrate_fast_build(std::env::var("LARP_RT_REHYDRATE_FAST_BUILD").ok().as_deref()))
+}
+
+fn apply_rehydrate_fast_build(top: bool, flags: u32) -> u32 {
+    if top {
+        return flags;
+    }
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    (flags & !fast_trace) | fast_build
+}
+
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
 /// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
 /// update, avoiding NVIDIA hangs), but the structure keeps the compactability and compacted
@@ -3424,6 +3633,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
 fn geometry(
+    shadows: &mut ShadowCache,
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Result<
@@ -3440,7 +3650,7 @@ fn geometry(
         describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+        let c = shadows.find(at, len).ok_or(Refusal::NoCopy)?;
         if c.left(at) < len {
             return Err(Refusal::NoCopy);
         }
@@ -6803,5 +7013,82 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn large_cards_use_larger_rt_block_chunks() {
+        assert_eq!(super::block_chunk_for(0), super::BLOCK_CHUNK);
+        assert_eq!(super::block_chunk_for(8 << 30), super::BLOCK_CHUNK);
+        assert_eq!(super::block_chunk_for(10 << 30), super::LARGE_BLOCK_CHUNK);
+        assert_eq!(super::block_chunk_for(16 << 30), super::LARGE_BLOCK_CHUNK);
+        assert_eq!(super::LARGE_BLOCK_CHUNK % (64 << 10), 0);
+    }
+
+    #[test]
+    fn rt_large_blocks_env_parsing() {
+        assert!(super::parse_rt_large_blocks(None));
+        assert!(super::parse_rt_large_blocks(Some("1")));
+        assert!(super::parse_rt_large_blocks(Some("on")));
+        assert!(!super::parse_rt_large_blocks(Some("0")));
+        assert!(!super::parse_rt_large_blocks(Some("off")));
+        assert!(!super::parse_rt_large_blocks(Some("FALSE")));
+        assert!(!super::parse_rt_large_blocks(Some("no")));
+    }
+
+    #[test]
+    fn span_cache_hits_evicts_and_invalidates_on_seq() {
+        let mut cache = super::SpanCache::<u32>::default();
+        let lookups = std::cell::Cell::new(0u32);
+        let fetch = |val: u32, from: u64, until: u64, end: u64| {
+            lookups.set(lookups.get() + 1);
+            Some((val, from, until, end))
+        };
+
+        assert_eq!(cache.get_with(1, 0x1000, 64, |_, _| fetch(1, 0x1000, 0x2000, 0x4000)), Some(1));
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(cache.get_with(1, 0x1800, 128, |_, _| fetch(99, 0, 0, 0)), Some(1));
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(cache.get_with(1, 0x1f00, 0x3000, |_, _| fetch(2, 0x1f00, 0x1f01, 0x5000)), Some(2));
+        assert_eq!(lookups.get(), 2);
+        assert_eq!(cache.get_with(2, 0x1800, 128, |_, _| fetch(3, 0x1000, 0x2000, 0x4000)), Some(3));
+        assert_eq!(lookups.get(), 3);
+        assert_eq!(cache.get_with(2, 0x3000, 16, |_, _| fetch(4, 0x3000, 0x3100, 0x3200)), Some(4));
+        assert_eq!(cache.get_with(2, 0x4000, 16, |_, _| fetch(5, 0x4000, 0x4100, 0x4200)), Some(5));
+        assert_eq!(cache.get_with(2, 0x5000, 16, |_, _| fetch(6, 0x5000, 0x5100, 0x5200)), Some(6));
+        assert_eq!(cache.get_with(2, 0x6000, 16, |_, _| fetch(7, 0x6000, 0x6100, 0x6200)), Some(7));
+        assert_eq!(lookups.get(), 7);
+        assert_eq!(cache.get_with(2, 0x1800, 16, |_, _| fetch(8, 0x1000, 0x2000, 0x4000)), Some(8));
+        assert_eq!(lookups.get(), 8);
+    }
+
+    #[test]
+    fn apply_rehydrate_fast_build_rewrites_blas_only() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        };
+        let compact = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        assert_eq!(
+            super::apply_rehydrate_fast_build(false, compact | fast_trace),
+            compact | fast_build
+        );
+        assert_eq!(
+            super::apply_rehydrate_fast_build(true, compact | fast_trace),
+            compact | fast_trace
+        );
+    }
+
+    #[test]
+    fn parse_rehydrate_fast_build_defaults_on_and_honors_disable() {
+        assert!(super::parse_rehydrate_fast_build(None));
+        assert!(super::parse_rehydrate_fast_build(Some("1")));
+        assert!(super::parse_rehydrate_fast_build(Some("true")));
+        assert!(!super::parse_rehydrate_fast_build(Some("0")));
+        assert!(!super::parse_rehydrate_fast_build(Some("off")));
+        assert!(!super::parse_rehydrate_fast_build(Some("FALSE")));
+        assert!(!super::parse_rehydrate_fast_build(Some("no")));
     }
 }

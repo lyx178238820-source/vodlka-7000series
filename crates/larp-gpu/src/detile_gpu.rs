@@ -245,6 +245,48 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
+/// Binds the GPU detile root signature and pipeline once for a wave of dispatches.
+///
+/// # Safety
+///
+/// The caller must provide an open graphics command list.
+// SAFETY: caller supplies an open list.
+pub(crate) unsafe fn bind_pass(list: &ID3D12GraphicsCommandList) -> bool {
+    let Some(pass) = pass() else { return false };
+    // SAFETY: the list is open and `pass` is `'static`.
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+    }
+    true
+}
+
+/// Records one detile dispatch assuming [`bind_pass`] succeeded and the caller
+/// manages the scratch output's `COMMON -> UAV -> COPY_SOURCE` barriers.
+///
+/// # Safety
+///
+/// The caller must provide an open graphics command list with the detile pass
+/// bound, scratch output in `UNORDERED_ACCESS`, and keep `prepared`'s resources
+/// alive until the GPU finishes executing the submission.
+// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+pub(crate) unsafe fn dispatch_only(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+    // SAFETY: the list is open, the resources live through the submission, and
+    // prepare established row, source, and output bounds.
+    unsafe {
+        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(
+            1,
+            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+        );
+        list.SetComputeRootUnorderedAccessView(
+            2,
+            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
+        );
+        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+    }
+}
+
 /// Records one dispatch and leaves its output ready for CopyTextureRegion.
 /// prepare() established the pipeline and valid resource sizes first.
 ///
@@ -271,16 +313,7 @@ unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &
         )]);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pipeline);
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(
-            1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
-        );
-        list.SetComputeRootUnorderedAccessView(
-            2,
-            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
-        );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        dispatch_only(list, prepared);
         list.ResourceBarrier(&[crate::host::transition(
             &prepared.output,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,

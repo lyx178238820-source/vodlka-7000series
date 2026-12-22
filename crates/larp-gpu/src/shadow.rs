@@ -3999,6 +3999,10 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
 /// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed

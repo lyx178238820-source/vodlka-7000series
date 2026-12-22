@@ -190,6 +190,22 @@ fn fast_place_enabled() -> bool {
     *ON.get_or_init(|| parse_fast_place(std::env::var("LARP_TEXHEAP_FAST_PLACE").ok().as_deref()))
 }
 
+thread_local! {
+    static IN_EARLY_MAKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn in_early_maker<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            IN_EARLY_MAKER.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = IN_EARLY_MAKER.with(|flag| flag.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -571,5 +587,22 @@ mod tests {
         assert!(!super::parse_fast_place(Some("false")));
         assert!(!super::parse_fast_place(Some("no")));
         assert!(!super::parse_fast_place(Some(" OFF ")));
+    }
+
+    #[test]
+    fn early_maker_flag_restores_nested_and_on_unwind() {
+        assert!(!IN_EARLY_MAKER.with(|f| f.get()));
+        in_early_maker(|| {
+            assert!(IN_EARLY_MAKER.with(|f| f.get()));
+            let panicked = std::panic::catch_unwind(|| {
+                in_early_maker(|| {
+                    assert!(IN_EARLY_MAKER.with(|f| f.get()));
+                    panic!("unwind check");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(IN_EARLY_MAKER.with(|f| f.get()));
+        });
+        assert!(!IN_EARLY_MAKER.with(|f| f.get()));
     }
 }
