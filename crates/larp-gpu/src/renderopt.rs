@@ -113,9 +113,9 @@ pub(crate) struct Mirror {
 }
 
 fn parse_opt_in_default_on(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -276,12 +276,13 @@ mod tests {
     use super::parse_opt_in_default_on;
 
     #[test]
-    fn view_mirror_defaults_on_and_opts_out() {
-        assert!(parse_opt_in_default_on(None));
-        assert!(parse_opt_in_default_on(Some("")));
+    fn view_mirror_defaults_off_and_opts_in() {
+        assert!(!parse_opt_in_default_on(None));
+        assert!(!parse_opt_in_default_on(Some("")));
         assert!(parse_opt_in_default_on(Some("1")));
         assert!(parse_opt_in_default_on(Some("on")));
         assert!(parse_opt_in_default_on(Some("true")));
+        assert!(parse_opt_in_default_on(Some(" YES ")));
         assert!(!parse_opt_in_default_on(Some("0")));
         assert!(!parse_opt_in_default_on(Some("off")));
         assert!(!parse_opt_in_default_on(Some("FALSE")));

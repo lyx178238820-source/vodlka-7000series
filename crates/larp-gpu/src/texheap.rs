@@ -176,15 +176,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
 }
 
 fn parse_fast_place(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
 /// Whether `texture` first tries placing inside existing D3D12MA blocks
 /// (`grow = 2`) without touching `cardmem::may_grow` (`LARP_TEXHEAP_FAST_PLACE`,
-/// default on; `0`/`off`/`false`/`no` calls `may_grow` first).
+/// default off; `1`/`on`/`true`/`yes` enables, otherwise `may_grow` is called first).
 fn fast_place_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_fast_place(std::env::var("LARP_TEXHEAP_FAST_PLACE").ok().as_deref()))
@@ -560,10 +560,12 @@ mod tests {
 
     #[test]
     fn fast_place_env_parsing() {
-        assert!(super::parse_fast_place(None));
+        assert!(!super::parse_fast_place(None));
+        assert!(!super::parse_fast_place(Some("")));
         assert!(super::parse_fast_place(Some("1")));
         assert!(super::parse_fast_place(Some("on")));
         assert!(super::parse_fast_place(Some("true")));
+        assert!(super::parse_fast_place(Some(" YES ")));
         assert!(!super::parse_fast_place(Some("0")));
         assert!(!super::parse_fast_place(Some("off")));
         assert!(!super::parse_fast_place(Some("false")));
