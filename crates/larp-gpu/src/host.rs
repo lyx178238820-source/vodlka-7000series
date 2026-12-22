@@ -15558,21 +15558,29 @@ impl Host {
                     0
                 }
             };
-            // Present 雪崩熔断默认关闭（仅在显式设置 LARP_PRESENT_BREAKER=1 时启用）：
-            // 实测外挂 XeFG 3x 下，在 Present 前人为插入 30ms+ 空等会欺骗 libxess_fg 的帧间隔估算器，
-            // 反而导致 Present 卡死 65~71ms 形成 100ms (10 FPS) 死循环；队列积压应由 LARP_PRESENT_MAX_INFLIGHT=1 平滑控制。
-            static BREAKER_ON: OnceLock<bool> = OnceLock::new();
-            let breaker_on = *BREAKER_ON.get_or_init(|| {
-                std::env::var("LARP_PRESENT_BREAKER")
+            // 动态自适应 Present 队列拥塞控制（默认开启，LARP_PRESENT_ADAPT=0 可关闭）：
+            // 当 8 帧窗口内出现 >= 3 次 present > 24ms（XeFG 队列开始爬坡雪崩）且不在冷却期内时，
+            // 仅排空【上一帧】残余队列（最多等 20ms，不等待当前帧 flown 以免破坏 XeFG 帧间隔估算），
+            // 并进入 16 帧冷却期，既打破 26->55ms 滚雪球，又绝不诱发 100ms 死循环。
+            static ADAPT_ON: OnceLock<bool> = OnceLock::new();
+            let adapt_on = *ADAPT_ON.get_or_init(|| {
+                std::env::var("LARP_PRESENT_ADAPT")
                     .ok()
-                    .is_some_and(|v| matches!(v.trim(), "1" | "on" | "ON" | "true" | "TRUE"))
+                    .is_none_or(|v| !matches!(v.trim(), "0" | "off" | "OFF" | "false" | "FALSE"))
             });
+            static ADAPT_COOLDOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            static PREV_FLOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let prev_flown = PREV_FLOWN.swap(flown, Ordering::Relaxed);
+            let cooldown = ADAPT_COOLDOWN.load(Ordering::Relaxed);
+            if cooldown > 0 {
+                ADAPT_COOLDOWN.store(cooldown - 1, Ordering::Relaxed);
+            }
             let slow_mask = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
-            if breaker_on && flown != 0 && slow_mask.count_ones() >= 2 {
+            if adapt_on && cooldown == 0 && prev_flown != 0 && slow_mask.count_ones() >= 3 {
                 let wait_t0 = std::time::Instant::now();
-                let deadline = wait_t0 + std::time::Duration::from_millis(80);
+                let deadline = wait_t0 + std::time::Duration::from_millis(20);
                 let mut line_guard = line();
-                while FINISHED.load(Ordering::Acquire) < flown {
+                while FINISHED.load(Ordering::Acquire) < prev_flown {
                     let now = std::time::Instant::now();
                     if now >= deadline {
                         break;
@@ -15585,14 +15593,15 @@ impl Host {
                         break;
                     }
                 }
-                let drained = FINISHED.load(Ordering::Acquire) >= flown;
+                let drained = FINISHED.load(Ordering::Acquire) >= prev_flown;
                 drop(line_guard);
                 PRESENT_SLOW_MASK.store(0, Ordering::Relaxed);
-                tracing::info!(
+                ADAPT_COOLDOWN.store(16, Ordering::Relaxed);
+                tracing::debug!(
                     waited_ms = format_args!("{:.1}", wait_t0.elapsed().as_secs_f64() * 1e3),
                     drained,
                     slow_mask = format_args!("0b{:08b}", slow_mask),
-                    "present snowball breaker drained current frame before Present"
+                    "adaptive present queue drained previous frame before Present"
                 );
             }
             #[cfg(feature = "diagnostics")]
@@ -15619,7 +15628,7 @@ impl Host {
                 let present_us = present_t0.elapsed().as_micros() as u64;
                 note_hitch_us(HITCH_PRESENT, present_us);
                 let prev = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
-                let next = (prev << 1) | u8::from(present_us > 28_000);
+                let next = (prev << 1) | u8::from(present_us > 24_000);
                 PRESENT_SLOW_MASK.store(next, Ordering::Relaxed);
                 if xefg {
                     crate::xefg::after_present();
