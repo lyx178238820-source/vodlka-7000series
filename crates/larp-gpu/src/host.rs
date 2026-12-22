@@ -15558,12 +15558,17 @@ impl Host {
                     0
                 }
             };
-            // Present 雪崩熔断（8 帧滑动位图窗口：任意 8 帧内出现 >= 2 次 present > 28ms 即触发）：
-            // 在本帧 the present's copy 已提交之后、调用 swap_chain.Present() 之前，
-            // 带 80ms 硬超时等当前帧 flown 在 GPU 上彻底落地，确保交到外挂 XeFG 时图形队列 100% 清空，
-            // 既避免正常 4~21ms Present 误触发，又能彻底切断雪崩（避免 15ms 超时导致 drained=false 死循环），且 80ms 硬超时绝不死锁。
+            // Present 雪崩熔断默认关闭（仅在显式设置 LARP_PRESENT_BREAKER=1 时启用）：
+            // 实测外挂 XeFG 3x 下，在 Present 前人为插入 30ms+ 空等会欺骗 libxess_fg 的帧间隔估算器，
+            // 反而导致 Present 卡死 65~71ms 形成 100ms (10 FPS) 死循环；队列积压应由 LARP_PRESENT_MAX_INFLIGHT=1 平滑控制。
+            static BREAKER_ON: OnceLock<bool> = OnceLock::new();
+            let breaker_on = *BREAKER_ON.get_or_init(|| {
+                std::env::var("LARP_PRESENT_BREAKER")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "on" | "ON" | "true" | "TRUE"))
+            });
             let slow_mask = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
-            if flown != 0 && slow_mask.count_ones() >= 2 {
+            if breaker_on && flown != 0 && slow_mask.count_ones() >= 2 {
                 let wait_t0 = std::time::Instant::now();
                 let deadline = wait_t0 + std::time::Duration::from_millis(80);
                 let mut line_guard = line();
