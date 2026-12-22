@@ -2952,20 +2952,47 @@ fn tiles_after_copies() -> bool {
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 /// `LARP_D3D12_DRED=hw` is the lighter mode ([`dred_hw`]), not this.
-pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DredMode {
+    Off,
+    PageFaults,
+    Auto,
+    Full,
+}
+
+fn parse_dred(value: Option<&str>) -> DredMode {
+    match value.map(str::trim) {
+        None => DredMode::Off,
+        Some(v)
+            if v.is_empty()
+                || ["0", "off", "false", "no"]
+                    .iter()
+                    .any(|off| v.eq_ignore_ascii_case(off)) =>
+        {
+            DredMode::Off
+        }
+        Some(v) if v.eq_ignore_ascii_case("hw") => DredMode::PageFaults,
+        Some(v) if v.eq_ignore_ascii_case("auto") => DredMode::Auto,
+        Some(_) => DredMode::Full,
+    }
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("LARP_D3D12_DRED");
+        parse_dred(value.as_ref().map(|v| v.to_string_lossy()).as_deref())
     })
 }
 
-/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
-/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
-/// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
+/// Only full DRED inserts per-command markers and changes barrier folding
+/// and list parking. Safe start (`auto`) / `hw` keep `fold_barriers` and `can_park` on.
+pub(crate) fn dred_on() -> bool {
+    dred_mode() == DredMode::Full
+}
+
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
