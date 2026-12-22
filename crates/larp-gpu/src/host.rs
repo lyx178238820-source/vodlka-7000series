@@ -15433,14 +15433,14 @@ impl Host {
                     0
                 }
             };
-            // Present 雪崩熔断（8 帧滑动位图窗口：任意 8 帧内出现 >= 2 次 present > 22ms 即触发）：
+            // Present 雪崩熔断（8 帧滑动位图窗口：任意 8 帧内出现 >= 2 次 present > 28ms 即触发）：
             // 在本帧 the present's copy 已提交之后、调用 swap_chain.Present() 之前，
-            // 带 45ms 硬超时等当前帧 flown 在 GPU 上彻底落地，确保交到外挂 XeFG 时图形队列 100% 清空，
-            // 覆盖连续慢帧及 2x/3x/4x/6x 各类“1 慢 + N 快”交替雪崩，且 45ms 硬超时绝不死锁。
+            // 带 80ms 硬超时等当前帧 flown 在 GPU 上彻底落地，确保交到外挂 XeFG 时图形队列 100% 清空，
+            // 既避免正常 4~21ms Present 误触发，又能彻底切断雪崩（避免 15ms 超时导致 drained=false 死循环），且 80ms 硬超时绝不死锁。
             let slow_mask = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
             if flown != 0 && slow_mask.count_ones() >= 2 {
                 let wait_t0 = std::time::Instant::now();
-                let deadline = wait_t0 + std::time::Duration::from_millis(15);
+                let deadline = wait_t0 + std::time::Duration::from_millis(80);
                 let mut line_guard = line();
                 while FINISHED.load(Ordering::Acquire) < flown {
                     let now = std::time::Instant::now();
@@ -15489,7 +15489,7 @@ impl Host {
                 let present_us = present_t0.elapsed().as_micros() as u64;
                 note_hitch_us(HITCH_PRESENT, present_us);
                 let prev = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
-                let next = (prev << 1) | u8::from(present_us > 55_000);
+                let next = (prev << 1) | u8::from(present_us > 28_000);
                 PRESENT_SLOW_MASK.store(next, Ordering::Relaxed);
                 if xefg {
                     crate::xefg::after_present();
