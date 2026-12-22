@@ -14520,6 +14520,12 @@ fn own_buffers() -> u32 {
     })
 }
 
+/// The swap chain's buffers as it is made ([`buffers`]), for how far the
+/// title's frames run ahead of the card (`crate::slotfree`).
+pub(crate) fn swap_buffers() -> u32 {
+    buffers()
+}
+
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()

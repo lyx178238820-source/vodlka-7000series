@@ -15,21 +15,30 @@
 //! a host texture whose bytes are copied in at the next submission, and a
 //! list sent before reads the texture's piece of the heap as it was left.
 //!
-//! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
-//! on the title's thread) queues the slot, and it is pushed ([`send`], and
-//! at each later free) when [`FRAMES`] frames have begun since and every
-//! submission started by then has finished. The frames counted are the
-//! title's submit thread's (`crate::frame::current`: the frame-begin items it
-//! has processed), not its render thread's, and a frame's lists are all
-//! submitted once the submit thread begins the next frame. While the render
-//! thread records frame M, the last frame whose lists can name the slot is
-//! M, and the count is M-2 at least: the render thread waits for the present
-//! before the last, no more.
-//! Once it has recorded M, that last frame is M+1, which the update thread
-//! builds then and whose draw data may name the slot, and the count is M-1
-//! at least. Either way the count rises by three before every such list is
-//! submitted. Until the
-//! push no view can be written in the slot: the pool does not have it. The
+//! So the push waits, in two phases: [`defer`] (from the detour of
+//! `desc_view_pool_free`, on the title's thread) queues the slot; once
+//! [`frames_for`] frames have begun since, [`send`] stamps it with the
+//! next submission, and it is pushed ([`send`], and at each later free)
+//! when that submission has finished. The frames counted are the title's
+//! submit thread's (`crate::frame::current`: the frame-begin items it has
+//! processed), not its render thread's, and a frame's lists are all
+//! submitted once the submit thread begins the next frame. While the
+//! render thread records frame M, the last frame whose lists can name the
+//! slot is M, and the count is M-2 at least: the render thread waits for
+//! the present before the last, no more. Once it has recorded M, that last
+//! frame is M+1, which the update thread builds then and whose draw data
+//! may name the slot, and the count is M-1 at least. How far the render
+//! thread runs ahead follows the presents' queue: the swap chain's buffers,
+//! and one frame more while frame generation holds a picture back
+//! ([`swap_buffers`]). So the wait is one frame past that depth, four at
+//! least.
+//!
+//! Only [`send`], on the ordered submission path just before the host
+//! counts its next submission, stamps: a free can run on any title thread
+//! while detached lists still wait to be submitted, and those may name the
+//! slot. The stamp is that next submission (started + 1), waited for even
+//! if the card has finished everything started so far. Until the push no
+//! view can be written in the slot: the pool does not have it. The
 //! layer's own state is as before: the detour tells it at the title's call
 //! that the slot is freed (`crate::descriptor` `view_slot_freeing`,
 //! `view_slot_freed`), and its record reads as no view from then
@@ -45,36 +54,57 @@
 //! that view's making must find the hold over. So no record is ever written
 //! in a slot whose hold stands, and one clock, this module's, ends both.
 //!
-//! The pool has no count of its own and `desc_view_pool_alloc` returns 0
-//! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same, counted and said once.
+//! The pool has no count of its own and its callers assume a list that is
+//! not empty. More than [`LIMIT`] slots waiting is warned of (once) and
+//! counted, but pressure never lets a slot past either phase: pushed early,
+//! a slot's next view overwrote what lists still in flight read (stale or
+//! wrong textures).
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
-
-mod pace;
 
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
-/// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
-const FRAMES: u64 = 3;
+/// How deep the presents' queue is: the swap chain's buffers
+/// (`LARP_SWAP_BUFFERS`, or Streamline's when it owns the swap chain), and
+/// one more while frame generation holds a title picture back to generate
+/// from (AMD's FSR swap chain, or the layer's own generation).
+pub(crate) fn swap_buffers() -> u64 {
+    let generating = crate::fsrfg::proxy() || crate::dlssfg::running().is_some();
+    u64::from(crate::host::swap_buffers()) + u64::from(generating)
+}
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame.
+/// Frames the submit thread must have begun since a free before its stamp
+/// is taken: one past the presents' queue, four at least (module comment).
+fn frames_for(buffers: u64) -> u64 {
+    buffers.max(3) + 1
+}
+
+/// Whether this thread may stamp: the submit-ahead worker counts as busy
+/// until it returns, and its predecessors in the line have already run, so
+/// it may even while more is queued; any other thread only while the line
+/// is empty.
+pub(crate) fn may_stamp() -> bool {
+    stamp_allowed(crate::submitahead::busy(), crate::submitahead::on_worker)
+}
+
+fn stamp_allowed(busy: bool, on_worker: impl FnOnce() -> bool) -> bool {
+    !busy || on_worker()
+}
+
+/// Slots waiting before a warning. The pool holds 327,680; a driven run
+/// frees up to some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
 struct Waiting {
     slot: u64,
     /// The frame of the free.
     frame: u64,
-    /// The last submission started when [`FRAMES`] frames had begun since
-    /// the free; 0 until then.
+    /// The submission to wait for after the frames' wait; 0 until stamped.
     stamp: u64,
 }
 
@@ -102,21 +132,22 @@ impl Queue {
     }
 
     #[cfg(test)]
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
-        self.stamp(frame, started);
+    fn take_ready(&mut self, frame: u64, finished: u64) -> (Vec<u64>, u64) {
         self.take_stamped(frame, finished, usize::MAX)
     }
 
-    // Always advance the cursor, even when another caller is returning slots
-    // or the frame budget is exhausted. Delaying a stamp changes its fence.
-    fn stamp(&mut self, frame: u64, started: u64) {
-        // Oldest first, so the frames and the stamps rise along the queue.
-        let stamp_value = started.max(1);
+    /// Stamps the entries, from `self.stamped`, whose `wait` frames are
+    /// over with the next submission. Only the ordered submission path can
+    /// (`can_stamp`); oldest first, so frames and stamps rise along the queue.
+    fn stamp(&mut self, frame: u64, started: u64, can_stamp: bool, wait: u64) {
+        if !can_stamp {
+            return;
+        }
         while let Some(w) = self.entries.get_mut(self.stamped) {
-            if frame < w.frame.saturating_add(FRAMES) {
+            if frame < w.frame.saturating_add(wait) {
                 break;
             }
-            w.stamp = stamp_value;
+            w.stamp = started.saturating_add(1);
             self.stamped += 1;
         }
     }
@@ -125,25 +156,19 @@ impl Queue {
         self.stamped != 0 && self.entries[0].stamp <= finished
     }
 
-    fn take_stamped(&mut self, frame: u64, finished: u64, limit: usize) -> (Vec<u64>, u64, u64) {
+    /// Drains the stamped entries whose submission has finished, up to `limit`
+    /// (the pacing chunk); the slots and the frames they waited in all.
+    /// Pressure past `LIMIT` never lets a slot past either phase.
+    fn take_stamped(&mut self, frame: u64, finished: u64, limit: usize) -> (Vec<u64>, u64) {
         let mut ready = Vec::new();
-        let mut early = 0u64;
         let mut waited_frames = 0u64;
-        while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
-            if !over && (ready.len() >= limit || w.stamp == 0 || finished < w.stamp) {
-                break;
-            }
-            let was_stamped = w.stamp != 0;
-            early += u64::from(over && (!was_stamped || finished < w.stamp));
+        while self.stamped > 0 && ready.len() < limit && self.entries[0].stamp <= finished {
+            let w = self.entries.pop_front().unwrap();
             waited_frames += frame.saturating_sub(w.frame);
             ready.push(w.slot);
-            self.entries.pop_front();
-            if was_stamped {
-                self.stamped -= 1;
-            }
+            self.stamped -= 1;
         }
-        (ready, early, waited_frames)
+        (ready, waited_frames)
     }
 }
 
@@ -158,7 +183,7 @@ static PUSH: AtomicUsize = AtomicUsize::new(0);
 
 const DEFERRED: usize = 0;
 const PUSHED: usize = 1;
-const EARLY: usize = 2;
+const OVER_LIMIT: usize = 2;
 const WAITED_FRAMES: usize = 3;
 /// Host slots made null while their slot waits here: of texture and other
 /// views (must be 0: `crate::texevents::freed_held` keeps a registry
@@ -169,7 +194,7 @@ const NULLED_WAITING: usize = 4;
 const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
-static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+static LIMIT_SAID: AtomicBool = AtomicBool::new(false);
 /// The slots in [`QUEUE`], by their record's address, so host descriptor
 /// mirroring keeps showing a freed slot's view (including buffer views) until
 /// [`send`] finishes waiting for in-flight GPU submissions.
@@ -249,10 +274,19 @@ fn drain(push: usize, insert: Option<u64>) {
     if push == 0 || q.entries.is_empty() {
         return;
     }
-    q.stamp(frame, crate::host::started());
     // Never chase newer submissions or new frees while draining this call.
     let finished = crate::host::finished();
-    if !q.eligible(finished) && q.entries.len() <= LIMIT {
+    // Only the ordered submission path (`send`) stamps; a free only drains
+    // what is over.
+    if insert.is_none() && may_stamp() {
+        q.stamp(frame, crate::host::started(), true, frames_for(swap_buffers()));
+    }
+    if !q.eligible(finished) {
+        let over = insert.is_some() && q.entries.len() > LIMIT;
+        drop(q);
+        if over {
+            note_over_limit();
+        }
         return;
     }
     let depth = q.entries.len();
@@ -262,20 +296,29 @@ fn drain(push: usize, insert: Option<u64>) {
     } else {
         pace::Permit::Unlimited
     };
-    if permit == pace::Permit::Busy && depth <= LIMIT {
+    if permit == pace::Permit::Busy {
+        let over = insert.is_some() && q.entries.len() > LIMIT;
+        drop(q);
+        if over {
+            note_over_limit();
+        }
         return;
     }
     let mut left = q.stamped;
     loop {
-        let (ready, early, waited) = q.take_stamped(frame, finished, permit.limit().min(left));
+        let (ready, waited) = q.take_stamped(frame, finished, permit.limit().min(left));
         HAS_WAITING.store(!q.entries.is_empty(), Release);
+        let over = insert.is_some() && q.entries.len() > LIMIT;
         drop(q);
         let count = ready.len();
         let clock = paced.then(Instant::now);
-        finish_send(push, ready, early, waited);
+        finish_send(push, ready, waited);
+        if over {
+            note_over_limit();
+        }
         let cost = clock.map_or(0, |t| t.elapsed().as_nanos() as u64);
         if !permit.owns_budget() {
-            // Baseline, or only the original LIMIT overflow while a drain is busy.
+            // Baseline, or a single catch-up chunk.
             break;
         }
         q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,18 +333,19 @@ fn drain(push: usize, insert: Option<u64>) {
     }
 }
 
-fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+fn note_over_limit() {
+    FRAME[OVER_LIMIT].fetch_add(1, Relaxed);
+    if !LIMIT_SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            "freed view slots: more than {LIMIT} wait to go back to the title's pool; none goes back before its \
+             lists have finished (said once; counted in the periodic line)"
+        );
+    }
+}
+
+fn finish_send(push: usize, ready: Vec<u64>, waited_frames: u64) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
-    }
-    if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
-        if EARLY_SAID.swap(1, Relaxed) == 0 {
-            tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
-            );
-        }
     }
     if ready.is_empty() {
         return;
@@ -387,8 +431,8 @@ static NULLED_SAID: AtomicU64 = AtomicU64::new(0);
 static NULLED_BY: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
 
 /// The periodic line (diagnostics builds): per frame, the frees held back
-/// and the slots pushed, how long they waited, those pushed early for the
-/// limit (must be 0), and the host slots made null while they waited
+/// and the slots pushed, how long they waited, frees with more than the
+/// limit waiting (must be 0), and the host slots made null while they waited
 /// ([`nulled`]), then those of texture and other views by what they showed.
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
@@ -398,13 +442,13 @@ pub(crate) fn line(frames: f64) {
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
-                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
+                 on average), {:.2} frees above {LIMIT} waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
                  {:.2}; now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
-                c[EARLY] / frames,
+                c[OVER_LIMIT] / frames,
                 c[NULLED_WAITING] / frames,
                 c[NULLED_WAITING + 1] / frames,
                 MOST.load(Relaxed),
@@ -427,46 +471,346 @@ pub(crate) fn line(frames: f64) {
     let _ = frames;
 }
 
+mod pace {
+    //! Soft wall-time budget for completed view slots. Protected by QUEUE.
+    //! At most one ordinary drainer owns it. A concurrent caller never waits
+    //! for a callback and can still drain completed slots; pressure past
+    //! LIMIT never pushes a slot early.
+    use super::{LIMIT, Queue, frames_for};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    pub(super) const CHUNK: usize = 64;
+    const FRAME_NS: u64 = 2_000_000;
+    // Allow one more budget if submissions continue during a long load/stall.
+    // This never advances the frame used to stamp entries or test their age.
+    const STALLED: Duration = Duration::from_millis(50);
+    const HIGH_WATER: usize = LIMIT / 2;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SLOT_PACE").as_deref() == Ok("1"))
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Permit {
+        Unlimited,
+        Normal,
+        CatchUp,
+        Busy,
+    }
+
+    impl Permit {
+        pub(super) fn owns_budget(self) -> bool {
+            matches!(self, Self::Normal | Self::CatchUp)
+        }
+
+        pub(super) fn limit(self) -> usize {
+            match self {
+                Self::Unlimited => usize::MAX,
+                Self::Normal | Self::CatchUp => CHUNK,
+                Self::Busy => 0,
+            }
+        }
+    }
+
+    pub(super) struct Budget {
+        frame: u64,
+        spent: u64,
+        exhausted_at: Option<Instant>,
+        active: bool,
+    }
+
+    impl Budget {
+        pub(super) const fn new() -> Self {
+            Self { frame: 0, spent: 0, exhausted_at: None, active: false }
+        }
+
+        pub(super) fn exhausted(&self) -> bool {
+            self.spent >= FRAME_NS
+        }
+
+        // Only called with eligible work.
+        pub(super) fn claim(&mut self, frame: u64, depth: usize, age: u64) -> Permit {
+            if self.active {
+                return Permit::Busy;
+            }
+            if frame != self.frame || self.exhausted_at.is_some_and(|at| at.elapsed() >= STALLED) {
+                self.frame = frame;
+                self.spent = 0;
+                self.exhausted_at = None;
+            }
+            let permit = if !self.exhausted() {
+                Permit::Normal
+            } else if depth >= HIGH_WATER || age >= frames_for(3) + 2 {
+                Permit::CatchUp
+            } else {
+                return Permit::Busy;
+            };
+            self.active = true;
+            permit
+        }
+
+        pub(super) fn charge(&mut self, cost_ns: u64, more: bool) -> bool {
+            debug_assert!(self.active);
+            self.spent = self.spent.saturating_add(cost_ns);
+            if self.exhausted() {
+                // Catch-up chunks must not keep pushing the deadline back.
+                self.exhausted_at.get_or_insert_with(Instant::now);
+            }
+            self.active = more && !self.exhausted();
+            self.active
+        }
+    }
+
+    /// Declare before taking the queue lock. During unwinding the queue guard
+    /// must drop first. A reentrant drain never owns this claim.
+    pub(super) struct DrainGuard<'a> {
+        queue: &'a Mutex<Queue>,
+        armed: bool,
+    }
+
+    impl<'a> DrainGuard<'a> {
+        pub(super) fn new(queue: &'a Mutex<Queue>) -> Self {
+            Self { queue, armed: false }
+        }
+
+        pub(super) fn claim(&mut self, budget: &mut Budget, frame: u64, depth: usize, age: u64) -> Permit {
+            let permit = budget.claim(frame, depth, age);
+            self.armed = permit.owns_budget();
+            permit
+        }
+
+        pub(super) fn charge(&mut self, budget: &mut Budget, cost_ns: u64, more: bool) -> bool {
+            self.armed = budget.charge(cost_ns, more);
+            self.armed
+        }
+    }
+
+    impl Drop for DrainGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.queue.lock().unwrap_or_else(|e| e.into_inner()).pace.active = false;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn stalled_frame_can_retry_only_ready_slots_and_never_steals_a_claim() {
+            let mut q = Queue::new();
+            let wait = frames_for(3);
+            q.push(1, 7);
+            q.push(2, 8);
+            q.push(3, 10);
+            q.stamp(11, 41, true, wait);
+            q.stamp(12, 42, true, wait);
+            assert_eq!(q.pace.claim(11, 3, 4), Permit::Normal);
+            assert!(!q.pace.charge(FRAME_NS, false));
+            // Simulate a long pause without sleeping or advancing frame 11.
+            q.pace.exhausted_at = Some(Instant::now() - STALLED);
+            assert_eq!(q.pace.claim(11, 3, 4), Permit::Normal);
+            assert_eq!(q.pace.claim(11, LIMIT, 20), Permit::Busy);
+            assert_eq!(q.take_stamped(11, 42, CHUNK), (vec![1], 4));
+            assert_eq!(q.stamped, 1);
+            assert_eq!(q.entries[0].stamp, 43);
+            assert_eq!(q.entries[1].stamp, 0);
+            assert!(!q.pace.charge(FRAME_NS, false));
+            assert!(q.pace.exhausted());
+        }
+
+        #[test]
+        fn callback_unwind_releases_only_the_owning_drain() {
+            let queue = Mutex::new(Queue::new());
+            let result = std::panic::catch_unwind(|| {
+                let mut owner = DrainGuard::new(&queue);
+                let mut q = queue.lock().unwrap();
+                assert_eq!(owner.claim(&mut q.pace, 10, 100, frames_for(3)), Permit::Normal);
+                assert!(owner.charge(&mut q.pace, 1, true));
+                drop(q);
+                // Re-entry during the second callback must not disarm the outer drain.
+                let mut nested = DrainGuard::new(&queue);
+                assert_eq!(nested.claim(&mut queue.lock().unwrap().pace, 11, LIMIT, 10), Permit::Busy);
+                drop(nested);
+                assert!(queue.lock().unwrap().pace.active);
+                panic!("simulated callback failure");
+            });
+            let err = result.unwrap_err();
+            assert_eq!(err.downcast_ref::<&str>(), Some(&"simulated callback failure"));
+            let mut q = queue.lock().unwrap();
+            assert_eq!(q.pace.spent, 1);
+            assert_eq!(q.pace.claim(10, 99, frames_for(3)), Permit::Normal);
+        }
+
+        #[test]
+        fn both_callers_share_the_clock_and_never_steal_an_active_drain() {
+            let wait = frames_for(3);
+            let mut b = Budget::new();
+            assert_eq!(b.claim(50, 200, wait), Permit::Normal);
+            assert!(b.charge(FRAME_NS / 2, true));
+            assert_eq!(b.claim(51, LIMIT, 20), Permit::Busy);
+            assert!(!b.charge(1, false));
+            assert_eq!(b.claim(50, 200, wait), Permit::Normal);
+            assert!(!b.charge(FRAME_NS / 2, true));
+            assert_eq!(b.claim(50, 200, wait), Permit::Busy);
+            assert_eq!(b.claim(50, 200, wait + 2), Permit::CatchUp);
+            assert!(!b.charge(1, false));
+            assert_eq!(b.claim(50, HIGH_WATER, wait), Permit::CatchUp);
+            assert!(!b.charge(1, false));
+            assert_eq!(b.claim(51, 200, wait), Permit::Normal);
+        }
+
+        #[test]
+        fn partial_returns_keep_the_original_stamps_and_fifo() {
+            let mut q = Queue::new();
+            let wait = frames_for(3);
+            for i in 0..150 { q.push(i, 1); }
+            q.push(150, 2);
+            q.stamp(5, 7, true, wait);
+            assert!(!q.eligible(7));
+            assert!(q.take_stamped(5, 7, CHUNK).0.is_empty());
+            assert_eq!(q.take_stamped(5, 8, CHUNK).0, (0..64).collect::<Vec<_>>());
+            assert_eq!(q.stamped, 86);
+            q.stamp(6, 14, true, wait);
+            assert!(q.take_stamped(6, 8, 0).0.is_empty());
+            assert_eq!(q.take_stamped(6, 8, CHUNK).0, (64..128).collect::<Vec<_>>());
+            assert_eq!(q.take_stamped(6, 8, CHUNK).0, (128..150).collect::<Vec<_>>());
+            assert_eq!(q.stamped, 1);
+            assert!(!q.eligible(14));
+            assert_eq!(q.take_stamped(6, 15, CHUNK), (vec![150], 4));
+            assert_eq!(q.stamped, 0);
+            assert!(q.entries.is_empty());
+        }
+
+        #[test]
+        fn busy_limit_never_returns_slots_early() {
+            let mut q = Queue::new();
+            let wait = frames_for(3);
+            for i in 0..=LIMIT { q.push(i as u64, 10); }
+            q.stamp(14, 8, true, wait);
+            assert_eq!(q.stamped, LIMIT + 1);
+            assert_eq!(q.take_stamped(14, 8, Permit::Busy.limit()), (vec![], 0));
+            assert_eq!(q.entries.len(), LIMIT + 1);
+            q.push(99_999, 14);
+            assert_eq!(q.take_stamped(14, 9, Permit::Busy.limit()), (vec![], 0));
+            assert_eq!(q.entries.len(), LIMIT + 2);
+            assert_eq!(q.take_stamped(14, 9, CHUNK), ((0..64).collect::<Vec<_>>(), 64 * 4));
+            assert_eq!(q.stamped, LIMIT + 1 - 64);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_frames_follow_swap_chain_depth() {
+        assert_eq!(frames_for(2), 4);
+        assert_eq!(frames_for(3), 4);
+        // Four buffers, or three with frame generation holding a picture.
+        assert_eq!(frames_for(4), 5);
+        assert_eq!(frames_for(8), 9);
+    }
+
+    #[test]
+    fn only_the_actual_worker_can_stamp_while_busy() {
+        assert!(stamp_allowed(false, || panic!("idle path never needs TLS")));
+        assert!(stamp_allowed(true, || true));
+        assert!(!stamp_allowed(true, || false));
+        let impostor = std::thread::Builder::new()
+            .name("larp-submit-ahead".into())
+            .spawn(|| stamp_allowed(true, crate::submitahead::on_worker))
+            .unwrap();
+        assert!(!impostor.join().unwrap());
+    }
+
+    #[test]
+    fn defer_and_busy_non_worker_cannot_stamp_even_on_a_fast_gpu() {
+        let mut queue = Queue::new();
+        queue.push(32, 1);
+        let wait = frames_for(3);
+        assert!(queue.take_ready(20, 7).0.is_empty());
+        queue.stamp(20, 8, false, wait);
+        assert_eq!(queue.stamped, 0);
+        assert!(queue.take_ready(20, 8).0.is_empty());
+        queue.stamp(20, 8, true, wait);
+        assert_eq!(queue.entries[0].stamp, 9);
+        assert!(queue.take_ready(20, 8).0.is_empty());
+        queue.stamp(21, 10, false, wait);
+        assert_eq!(queue.take_ready(21, 9), (vec![32], 20));
+        assert_eq!(queue.stamped, 0);
+    }
+
+    #[test]
+    fn slots_pass_the_frame_and_submission_gates_in_order() {
+        let mut queue = Queue::new();
+        for (slot, frame) in [(32, 1), (64, 2)] {
+            queue.push(slot, frame);
+        }
+        let wait = frames_for(3);
+        for frame in 1..5 {
+            queue.stamp(frame, 9, true, wait);
+            assert_eq!(queue.stamped, 0);
+        }
+        queue.stamp(5, 10, true, wait);
+        assert_eq!(queue.stamped, 1);
+        assert_eq!(queue.entries[0].stamp, 11);
+        assert!(queue.take_ready(5, 10).0.is_empty());
+        queue.stamp(6, 11, true, wait);
+        assert_eq!(queue.take_ready(6, 11).0, [32]);
+        assert_eq!(queue.take_ready(6, 12).0, [64]);
+        assert!(queue.entries.is_empty());
+    }
+
+    #[test]
+    fn pressure_never_returns_an_unstamped_or_unfinished_slot() {
+        let mut queue = Queue::new();
+        for slot in 1..=LIMIT as u64 + 1 {
+            queue.push(slot, 1);
+        }
+        assert!(queue.take_ready(5, 9).0.is_empty());
+        queue.stamp(5, 9, true, frames_for(3));
+        queue.push(0, 5);
+        assert!(queue.take_ready(5, 9).0.is_empty());
+        assert_eq!(queue.take_ready(5, 10).0.len(), LIMIT + 1);
+        assert_eq!(queue.stamped, 0);
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(queue.entries[0].slot, 0);
+    }
 
     fn ref_take_ready(
         q: &mut VecDeque<Waiting>,
         frame: u64,
         started: u64,
         finished: u64,
-    ) -> (Vec<u64>, u64, u64) {
-        if q.is_empty() {
-            return (Vec::new(), 0, 0);
-        }
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
+        can_stamp: bool,
+    ) -> (Vec<u64>, u64) {
+        if can_stamp {
+            for w in q.iter_mut() {
+                if w.stamp == 0 && frame >= w.frame + 4 {
+                    w.stamp = started + 1;
+                }
             }
-            if frame < w.frame.saturating_add(FRAMES) {
-                break;
-            }
-            w.stamp = started.max(1);
         }
         let mut ready = Vec::new();
-        let mut early = 0u64;
-        let mut waited_frames = 0u64;
+        let mut waited_frames = 0;
         while let Some(w) = q.front() {
-            let over = q.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if w.stamp == 0 || finished < w.stamp {
                 break;
             }
-            early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-            waited_frames += frame.saturating_sub(w.frame);
+            waited_frames += frame - w.frame;
             ready.push(w.slot);
             q.pop_front();
         }
-        (ready, early, waited_frames)
+        (ready, waited_frames)
     }
 
     #[test]
-    fn queue_stamp_cursor_matches_full_scan_and_limit_eviction() {
+    fn queue_stamp_cursor_matches_full_scan() {
         let mut fast = Queue::new();
         let mut reference: VecDeque<Waiting> = VecDeque::new();
         let mut slot = 0x1000u64;
@@ -502,54 +846,22 @@ mod tests {
                 slot += 0x20;
                 fast.push(slot, frame);
                 reference.push_back(Waiting { slot, frame, stamp: 0 });
-                let got = fast.take_ready(frame, started, finished);
-                let exp = ref_take_ready(&mut reference, frame, started, finished);
+                let can_stamp = step % 3 == 0;
+                fast.stamp(frame, started, can_stamp, frames_for(3));
+                let got = fast.take_ready(frame, finished);
+                let exp = ref_take_ready(&mut reference, frame, started, finished, can_stamp);
                 assert_eq!(got, exp);
                 check_invariant(&fast, &reference);
             }
         }
 
-        // Drain everything.
-        frame += FRAMES + 1;
-        started += 1;
-        finished = started;
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
-        assert_eq!(got, exp);
+        frame += 4;
+        fast.stamp(frame, started, true, frames_for(3));
+        for done in [started, started + 1] {
+            assert_eq!(fast.take_ready(frame, done), ref_take_ready(&mut reference, frame, started, done, true));
+            check_invariant(&fast, &reference);
+        }
         assert!(fast.entries.is_empty());
-        assert_eq!(fast.stamped, 0);
-
-        // Exceed LIMIT while stamped == 0 (all unstamped -> early eviction must not underflow stamped).
-        for _ in 0..=LIMIT + 10 {
-            slot += 0x20;
-            fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
-        }
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
-        assert_eq!(got, exp);
-        assert_eq!(got.1, 11);
-        assert_eq!(fast.stamped, 0);
-        check_invariant(&fast, &reference);
-
-        // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
-        frame += FRAMES;
-        started += 10;
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
-        assert_eq!(got, exp);
-        assert_eq!(fast.stamped, LIMIT);
-        for _ in 0..5 {
-            slot += 0x20;
-            fast.push(slot, frame);
-            reference.push_back(Waiting { slot, frame, stamp: 0 });
-        }
-        let got = fast.take_ready(frame, started, finished);
-        let exp = ref_take_ready(&mut reference, frame, started, finished);
-        assert_eq!(got, exp);
-        assert_eq!(got.1, 5);
-        assert_eq!(fast.stamped, LIMIT - 5);
-        check_invariant(&fast, &reference);
     }
 
     #[test]
@@ -557,7 +869,7 @@ mod tests {
     fn benchmark_slotfree_cursor_vs_full_scan() {
         use std::time::Instant;
 
-        // Driven run: ~2,800 frees/frame x 3+ frames queued (~8,400 entries, first 2,800 stamped waiting on GPU finish).
+        // Driven run: ~2,800 frees/frame x 4 frames queued (~11,200 entries, first 2,800 stamped waiting on GPU finish).
         let mut fast = Queue::new();
         let mut old: VecDeque<Waiting> = VecDeque::new();
         for f in 1..=4u64 {
@@ -567,16 +879,16 @@ mod tests {
                 old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
             }
         }
-        // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
-        let _ = fast.take_ready(4, 10, 9);
-        let _ = ref_take_ready(&mut old, 4, 10, 9);
+        // Frame 5 stamps frame 1 with submission 11, still in flight.
+        fast.stamp(5, 10, true, frames_for(3));
+        let _ = ref_take_ready(&mut old, 5, 10, 9, true);
 
         let defers = 2_800u64;
         let t0 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
-            let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
+            old.push_back(Waiting { slot: s, frame: 5, stamp: 0 });
+            let (ready, _) = ref_take_ready(&mut old, 5, 10, 9, true);
             std::hint::black_box(ready);
         }
         let old_dt = t0.elapsed();
@@ -584,8 +896,8 @@ mod tests {
         let t1 = Instant::now();
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
-            fast.push(s, 4);
-            let (ready, _, _) = fast.take_ready(4, 10, 9);
+            fast.push(s, 5);
+            let (ready, _) = fast.take_ready(5, 9);
             std::hint::black_box(ready);
         }
         let new_dt = t1.elapsed();

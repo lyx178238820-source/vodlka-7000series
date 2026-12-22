@@ -103,6 +103,17 @@ thread_local! {
     static WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+thread_local! {
+    /// True on the `larp-submit-ahead` worker thread (ordered-path check for
+    /// `crate::slotfree`).
+    static ON_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller runs on the `larp-submit-ahead` worker thread.
+pub(crate) fn on_worker() -> bool {
+    ON_WORKER.get()
+}
+
 fn lock() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -231,6 +242,7 @@ fn run(work: Work) {
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
     WORKER.set(true);
+    ON_WORKER.set(true);
     crate::host::frame_thread();
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
