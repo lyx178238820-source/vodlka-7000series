@@ -709,24 +709,42 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    start(p, REQUESTED);
-    if p.shaders.iter().any(|shader| shader.cull) {
+    let is_cull = p.shaders.iter().any(|shader| shader.cull);
+    let will_wait = is_cull
+        || (waits_for_all()
+            && !(p.base.is_some() && !p.lasting() && !quad_variant_waits())
+            && (!p.is_async_geometry() || wait_all_graphics()));
+    if will_wait && claim_direct_enabled() {
+        // Claim directly on this thread before queueing so a BELOW_NORMAL/EcoQoS
+        // pipeline worker cannot steal the build ahead of `wait_for`.
         wait_for(p, frame);
-    } else if waits_for_all() {
-        // Non-lasting quad mask variants seamlessly fall back to their base
-        // pipeline (`draw::State::quad_pipeline`) while workers finish building
-        // them (#1640), eliminating multi-second title-thread stalls.
-        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
-        }
     } else {
-        wait(p, frame);
-        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-            wait_lasting(p, frame);
+        start(p, REQUESTED);
+        if will_wait {
+            wait_for(p, frame);
+        } else if !waits_for_all() {
+            wait(p, frame);
+            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                wait_lasting(p, frame);
+            }
         }
     }
     p.made.get()?.as_ref()
+}
+
+fn parse_claim_direct(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether waiting callers in [`ready`] claim `NOT_QUEUED` pipelines directly
+/// before queueing (`LARP_PIPELINE_CLAIM_DIRECT`, default on; `0`/`off`/`false`/`no`
+/// reverts to queueing before claiming).
+fn claim_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_claim_direct(std::env::var("LARP_PIPELINE_CLAIM_DIRECT").ok().as_deref()))
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -869,7 +887,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let made_here_flag = claim(p);
+    let made_here_flag = if claim_direct_enabled() { claim_direct(p) } else { claim(p) };
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1091,6 +1109,26 @@ fn bump(p: &Arc<Pending>) {
 /// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
 ///   past the frame's wait ([`wait_lasting`]).
 ///
+/// Claims `p` directly for the waiting thread: transitions `NOT_QUEUED -> MAKING`
+/// (incrementing `WAITING`/`PEAK` to keep `finished()` balanced) or `QUEUED/REQUESTED -> MAKING`
+/// (keeping `WAITING` unchanged since `start()` already counted it).
+fn claim_direct(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = p.queue_state.load(Ordering::Relaxed);
+    match state {
+        NOT_QUEUED => {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            true
+        }
+        QUEUED | REQUESTED => {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
@@ -2765,5 +2803,41 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn claim_direct_env_parsing() {
+        assert!(parse_claim_direct(None));
+        assert!(parse_claim_direct(Some("1")));
+        assert!(parse_claim_direct(Some("on")));
+        assert!(!parse_claim_direct(Some("0")));
+        assert!(!parse_claim_direct(Some("off")));
+        assert!(!parse_claim_direct(Some("false")));
+        assert!(!parse_claim_direct(Some("no")));
+        assert!(!parse_claim_direct(Some(" OFF ")));
+    }
+
+    #[test]
+    fn claim_direct_transitions_and_balances_waiting() {
+        let p = Pending::new(Vec::new(), None);
+        let before = WAITING.load(Ordering::Relaxed);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(claim_direct(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
+        assert!(!claim_direct(&p), "second claim while MAKING must fail");
+        assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
+        // Simulate `finished()` restoring WAITING.
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before);
+        // Pre-queued items must not double-increment WAITING.
+        let p2 = Pending::new(Vec::new(), None);
+        p2.queue_state.store(REQUESTED, Ordering::Relaxed);
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        assert!(claim_direct(&p2));
+        assert_eq!(p2.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before + 1);
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(WAITING.load(Ordering::Relaxed), before);
     }
 }

@@ -260,6 +260,7 @@ pub(crate) struct Host {
     /// last ([`Host::copies_behind_tiles`]). Both under the submission lock.
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
+    tiles_for_copy: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
@@ -2115,6 +2116,7 @@ fn create() -> windows::core::Result<Host> {
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
+            tiles_for_copy: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
@@ -2942,6 +2944,24 @@ fn record_twin_copy(
 fn tiles_after_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
+}
+
+pub(crate) fn parse_copy_queue_tiles(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `Class::Geometry` tile mappings run on the copy queue directly
+/// (`LARP_COPY_QUEUE_TILES`, default on; `0` / `off` / `false` / `no` reverts to the graphics queue).
+fn copy_queue_tiles_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_copy_queue_tiles(std::env::var("LARP_COPY_QUEUE_TILES").ok().as_deref()))
+}
+
+pub(crate) fn copy_queue_tiles() -> bool {
+    copy_queue_tiles_on()
 }
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
@@ -10238,35 +10258,34 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
-    /// A send mapped chunks of the pieces' buffers on the graphics queue
-    /// (`crate::sparse::send`, under the submission lock): a fence of
-    /// their own is signalled behind them there, for the copy queue
-    /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
-    /// the submissions.
-    pub(crate) fn geometry_tiles_sent(&self) {
+    /// Signals `tiles_fence` on the graphics queue behind tile operations sent
+    /// there and returns the fence value.
+    pub(crate) fn signal_tiles_fence(&self) -> u64 {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Relaxed);
+        value
     }
 
-    /// The copy queue runs nothing sent to it from here on before the
-    /// graphics queue has mapped every chunk of the pieces' buffers whose
-    /// mapping was sent to it so far: a wait on the copy queue for the mappings' fence,
-    /// unless it waits for that much already or the fence has reached it.
-    /// Under the submission lock, as the sends are. No queue waits for
-    /// what is sent after its own wait: the fence's signal is on the
-    /// graphics queue before this wait is on the copy queue, and a host
-    /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
-    /// signal the copy queue got before or gets behind this.
-    fn copies_behind_tiles(&self) {
-        let value = self.tiles_sent.load(Ordering::Relaxed);
-        if value <= self.tiles_waited.load(Ordering::Relaxed) {
+    /// A send mapped chunks of reserved buffers or alias-pool resources on the
+    /// graphics queue (`crate::poolheap::send`, or `crate::sparse::send` when
+    /// `LARP_COPY_QUEUE_TILES=0`): signals `tiles_fence` and advances
+    /// `tiles_for_copy` so later copy-queue writes wait for those mappings.
+    pub(crate) fn geometry_tiles_sent(&self) {
+        let value = self.signal_tiles_fence();
+        self.tiles_for_copy.fetch_max(value, Ordering::Relaxed);
+    }
+
+    /// Orders `copy_queue` behind `tiles_fence` reaching `value`, unless it
+    /// already waited for at least `value` or the fence has completed.
+    fn wait_copy_for_tiles(&self, value: u64) {
+        if value == 0 || value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
         }
-        self.tiles_waited.store(value, Ordering::Relaxed);
+        self.tiles_waited.fetch_max(value, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
@@ -10277,6 +10296,26 @@ impl Host {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
+    }
+
+    /// The copy queue runs nothing sent to it from here on before the
+    /// graphics queue has mapped every chunk of the pieces' or alias-pool
+    /// buffers whose mapping was sent to it so far (`tiles_for_copy`).
+    fn copies_behind_tiles(&self) {
+        self.wait_copy_for_tiles(self.tiles_for_copy.load(Ordering::Relaxed));
+    }
+
+    /// Runs `Class::Geometry` tile mappings on `copy_queue` so they stay
+    /// FIFO-ordered after prior copy writes and before subsequent piece uploads
+    /// without a graphics-to-copy fence ping-pong. When `wait_tiles_fence > 0`,
+    /// waits for earlier alive-buffer graphics unmaps on that buffer first.
+    pub(crate) fn copy_tiles_send(&self, wait_tiles_fence: u64, send: impl FnOnce(&ID3D12CommandQueue)) {
+        if wait_tiles_fence > 0 {
+            self.wait_copy_for_tiles(wait_tiles_fence);
+        }
+        crate::submitzones::host(|| send(&self.copy_queue));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        self.signal_copies();
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
