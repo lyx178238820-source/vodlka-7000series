@@ -15078,6 +15078,7 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
+            crate::rt::coalesce_line();
             crate::shadow::first_retry::line();
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]

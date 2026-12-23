@@ -516,6 +516,9 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    /// Optional camera + consumed-input snapshot taken on the title thread
+    /// before deferring an upscaler dispatch onto a thin-list worker.
+    pub pre_snapshot: Option<(Option<Camera>, crate::framewarp::ConsumedInput)>,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -668,6 +671,18 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
+/// Captures the title thread's camera and consumed-input state before an
+/// upscaler dispatch is deferred onto a thin-list translator thread.
+pub(crate) fn snapshot_for_deferred() -> Option<(Option<Camera>, crate::framewarp::ConsumedInput)> {
+    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
+        return None;
+    }
+    Some((
+        CAMERA_SOURCE.get().and_then(|read| read()),
+        crate::framewarp::snapshot_consumed(),
+    ))
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -705,6 +720,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    let (camera, consumed) = d.pre_snapshot.unwrap_or_else(|| {
+        (
+            CAMERA_SOURCE.get().and_then(|read| read()),
+            crate::framewarp::snapshot_consumed(),
+        )
+    });
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -717,8 +738,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        consumed: crate::framewarp::snapshot_consumed(),
+        camera,
+        consumed,
     };
     if crate::framewarp::active() {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
