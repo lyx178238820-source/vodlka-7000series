@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -310,6 +310,8 @@ pub(crate) struct Sample {
     pub(crate) pool_milli: u64,
     /// The card's use is past the layer's target.
     pub(crate) card_over: bool,
+    /// The card's use is past its budget (or a paging stall counts as so).
+    pub(crate) card_over_budget: bool,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
@@ -331,6 +333,16 @@ impl Pressure {
     /// At level 0, with no lowering behind it.
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
+    /// A texture waited past a heartbeat for the driver to page it in
+    /// (`crate::residency`): the card is past its budget now, whatever its
+    /// last figures said. The next [`step`](Self::step) under pressure
+    /// raises at once instead of after [`RAISE_FRAMES`].
+    pub(crate) fn paging_stalled(&mut self) {
+        if self.level < MOST_PRESSURE {
+            self.hot = self.hot.max(RAISE_FRAMES - 1);
+        }
+    }
+
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
@@ -339,7 +351,7 @@ impl Pressure {
         // the title's targets and geometry), and thinning the near ones for
         // it would leave them blurred for good. Refusals raise to the top.
         let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
-        let pressed = s.refused > 0 || card_pressed;
+        let pressed = s.refused > 0 || s.card_over_budget || card_pressed;
         if pressed {
             self.calm = 0;
             self.hot += 1;
@@ -379,6 +391,25 @@ static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// [`crate::residency::paging_stalls`] at the last step.
+static PAGING_SEEN: AtomicU64 = AtomicU64::new(0);
+/// A paging stall was seen: the next trim of idle card heaps
+/// (`crate::heaps::trim_idle_card_spare`) lets every empty one go at once.
+static URGENT_TRIM: AtomicBool = AtomicBool::new(false);
+
+/// Whether a paging stall asked for an urgent trim since the last call.
+pub(crate) fn take_urgent_trim() -> bool {
+    URGENT_TRIM.swap(false, Relaxed)
+}
+
+/// Whether a new paging stall sheds VRAM now: the switch on
+/// (`LARP_PAGING_SHED`) and the card at or past its target. A paging wait
+/// past one beat also happens on a card with room (a burst of new textures
+/// on a loading screen); there it changes nothing, since lowering back
+/// takes hundreds of frames and the heaps let go would be made again.
+fn sheds_for_stall(new_stall: bool, on: bool, card: Option<Figures>) -> bool {
+    new_stall && on && card.is_some_and(|f| f.used >= f.target())
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -394,12 +425,24 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    // Paging waits since the last step (`crate::residency`): shed VRAM now,
+    // here, where no lock is held, and not in the wait (under the descriptor
+    // heap's lock, and the submissions').
+    let stalls = crate::residency::paging_stalls();
+    let new_stall = stalls > PAGING_SEEN.swap(stalls, Relaxed);
+    let card = figures();
+    let paging_stalled = sheds_for_stall(new_stall, crate::perf_flags::paging_shed(), card);
+    if paging_stalled {
+        p.paging_stalled();
+        URGENT_TRIM.store(true, Relaxed);
+    }
+    let card_over = paging_stalled || card.is_some_and(|f| f.used > f.target());
+    let card_over_budget = paging_stalled || card.is_some_and(|f| f.used > f.budget);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_over, card_over_budget }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -452,9 +495,18 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // What only grows, said with the rest so a long run's lines show a
+    // leak's size: the textures made for placed views (still mapped, and
+    // unmapped ones a holder of their host copy keeps), the idle host
+    // lists, and the process's own memory.
+    let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        placed_textures = placed,
+        placed_hosted,
+        placed_hosted_mb = mb(placed_bytes),
+        placed_evicted_held = crate::resource::placed_evicted_held(),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -735,8 +787,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false, card_over_budget: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false, card_over_budget: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -763,7 +815,7 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false, card_over_budget: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -774,12 +826,40 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false, card_over_budget: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn a_paging_stall_sheds_only_with_the_switch_on_and_the_card_at_its_target() {
+        let card = |used: u64| Some(Figures { budget: 8 << 30, system: 8 << 30, used });
+        let target = card(0).unwrap().target();
+        assert!(sheds_for_stall(true, true, card(target)));
+        assert!(sheds_for_stall(true, true, card(8 << 30)));
+        assert!(!sheds_for_stall(true, true, card(target - 1)), "a card with room");
+        assert!(!sheds_for_stall(true, false, card(8 << 30)), "LARP_PAGING_SHED=0");
+        assert!(!sheds_for_stall(false, true, card(8 << 30)), "no new stall");
+        assert!(!sheds_for_stall(true, true, None), "no figures");
+    }
+
+    #[test]
+    fn a_paging_stall_raises_the_pressure_at_once() {
+        // As `pressure_tick` steps it: a stall counts as over the budget.
+        const STALLED: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: true };
+        let mut p = Pressure::default();
+        p.paging_stalled();
+        assert_eq!(run(&mut p, STALLED, 1), [1], "the first frame after the stall, not the eighth");
+        // Each later stall raises again at once, up to the most.
+        for level in 2..=MOST_PRESSURE {
+            p.paging_stalled();
+            assert_eq!(run(&mut p, STALLED, 1), [level]);
+        }
+        p.paging_stalled();
+        assert!(run(&mut p, STALLED, 1).is_empty(), "held at the most");
     }
 
     #[test]
@@ -795,13 +875,13 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_over_budget: false };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true, card_over_budget: false };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));

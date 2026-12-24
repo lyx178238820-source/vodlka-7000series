@@ -2969,7 +2969,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.has_plane() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -9589,12 +9589,19 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                // Hold QUEUE_ORDER across the execute and signal so a
+                // background mips readback cannot interleave with
+                // relay_card_back/card_before sends on queue 0. Release it
+                // before card_sent/after_signal: never wait for the GPU under
+                // this lock.
+                let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 crate::residency::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
                 // The copy is live. Returning None now would drop its buffer and
                 // allow the next reader to reset an allocator still in use.
                 if let Err(e) = graphics.Signal(fence, sent) {
                     fail(format_args!("could not signal mip readback fence {sent} ({e})"));
                 }
+                drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 fence_wait::after_signal(
@@ -12652,7 +12659,7 @@ impl HostList {
             twin.colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
-            twin.plane.is_some(),
+            twin.has_plane(),
         );
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
@@ -12720,7 +12727,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);

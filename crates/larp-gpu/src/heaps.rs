@@ -65,6 +65,8 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
 const SPARE_IDLE_MS: u64 = 5_000;
+/// An empty card spare over the budget goes back sooner.
+const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -661,17 +663,41 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    // A texture waited for the driver's paging (`crate::cardmem`
+    // `take_urgent_trim`): every empty card heap goes now, not after 1 s.
+    // (taken only with figures: without them the request waits for a sweep
+    // that has some)
+    let Some(f) = crate::cardmem::figures() else { return };
+    let urgent = crate::cardmem::take_urgent_trim();
+    let over_budget = urgent || f.used > f.budget;
+    if !over_budget && (!crate::cardmem::tight_budget() || f.used < f.target()) {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
+    let mut released = Vec::new();
+    {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
+        for slot in &mut pools[Kind::Card as usize].heaps {
+            let idle = slot.as_ref().is_some_and(|h| {
+                h.empty()
+                    && (urgent
+                        || if over_budget {
+                            h.empty_since.is_some_and(|since| now.saturating_sub(since) >= OVER_BUDGET_IDLE_MS)
+                        } else {
+                            spare_idle(h.empty_since, now)
+                        })
+            });
+            if idle {
+                released.extend(slot.take());
+                if !urgent {
+                    break;
+                }
+            }
+        }
+    }
+    for heap in released {
+        release(Kind::Card, Some(heap));
+    }
 }
 
 #[cfg(test)]

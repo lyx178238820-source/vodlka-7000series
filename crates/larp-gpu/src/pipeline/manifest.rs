@@ -150,6 +150,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_REHYDRATE_FAST_BUILD",
     "LARP_DEFER_FSR",
     "LARP_RT_DEFER_COALESCE",
+    "LARP_ONE_QUEUE",
+    "LARP_PAGING_SHED",
+    "LARP_PLACED_UNMAP_EVICT",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_LAZY_DEPTH_PLANES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

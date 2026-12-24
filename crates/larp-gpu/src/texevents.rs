@@ -1432,8 +1432,26 @@ impl Late {
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        if by_drain && matches!(*state, Bytes::Reading) {
+            // The drain holds the submissions' lock: it waits for the worker in
+            // one-second beats the stall watcher sees, and says a long one.
+            let _noted = crate::stall::doing(crate::stall::Doing::TextureRead, late.address);
+            let began = std::time::Instant::now();
+            let mut said = false;
+            while matches!(*state, Bytes::Reading) {
+                state = late
+                    .settled
+                    .wait_timeout(state, std::time::Duration::from_secs(1))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                if !said && matches!(*state, Bytes::Reading) && began.elapsed() >= std::time::Duration::from_secs(2) {
+                    said = true;
+                    tracing::warn!(
+                        address = format_args!("{:#x}", late.address),
+                        "texture events: a drain still waits for a texture worker's read after 2 s (the driver making or                          paging that texture)"
+                    );
+                }
+            }
         }
         if !matches!(*state, Bytes::Waiting) {
             return;
@@ -1557,6 +1575,37 @@ fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
     }
 }
 
+/// A worker's [`read_late`] that survives a panic in it. Without this the
+/// worker thread ended, its entry stayed `Reading`, and the next drain to
+/// need it (under the submissions' lock) waited forever, with every later
+/// texture of the shard. Now the entry is read with no copy, as when upload
+/// memory runs out: the drain goes without it (the texture keeps what it
+/// held) and the worker takes the next. The read is not tried again on the
+/// drain: a panic that comes from the texture's own bytes would come again
+/// there, under the submissions' lock on the title's path. Upload memory
+/// the read took before it panicked is not given back.
+fn read_texture_kept(late: &Late) {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_late(late, false)));
+    if read.is_err() {
+        abandon_read(&mut late.state());
+        late.settled.notify_all();
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                address = format_args!("{:#x}", late.address),
+                "texture events: a texture worker's read panicked; that texture goes without its copy (said once)"
+            );
+        }
+    }
+}
+
+/// After a read panicked: a read still marked `Reading` is done, with no copy.
+fn abandon_read(state: &mut Bytes) {
+    if matches!(*state, Bytes::Reading) {
+        *state = Bytes::Read(None, 0);
+    }
+}
+
 /// Deterministic shard index for a texture's title address so every [`Late`]
 /// targeting the same texture runs on the same worker in strict FIFO order.
 fn texevent_shard_for(address: u64, shards: usize) -> usize {
@@ -1600,7 +1649,7 @@ fn send_late(late: &Arc<Late>) {
                             q = s.more.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    read_late(&next, false);
+                    read_texture_kept(&next);
                 }
             };
             match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
@@ -4002,17 +4051,18 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
     add(UNMAPS_WRITTEN, 1);
     let address = memory as u64;
-    let found = if crate::resource::addressed(resource) {
-        crate::resource::textures_at(address)
+    let upload = |found| feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0);
+    let uploaded = if crate::resource::addressed(resource) {
+        crate::resource::with_textures_at(address, upload)
     } else {
-        vec![crate::resource::AtAddress {
+        upload(vec![crate::resource::AtAddress {
             resource,
             placed: false,
             desc,
             host: crate::resource::host_copy_made(resource),
-        }]
+        }])
     };
-    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if uploaded == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -4413,25 +4463,28 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
 fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
-    let found = crate::resource::textures_at(address);
-    if found.is_empty() {
-        add(VIDEO_NO_TEXTURE, 1);
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Relaxed) < 16 {
-            tracing::warn!(
-                window_b = format_args!("{address:#x}"),
-                window_a = format_args!("{at:#x}"),
-                plane,
-                set,
-                object_at_window_a = !crate::resource::textures_at(at as u64).is_empty(),
-                "texture events: a video plane written back with no texture the title fills at its address"
-            );
+    // The placed textures there stay pinned through the feed (an unmap can
+    // evict them meanwhile: `crate::resource::PlacedEvicted`).
+    crate::resource::with_textures_at(address, |found| {
+        if found.is_empty() {
+            add(VIDEO_NO_TEXTURE, 1);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 16 {
+                tracing::warn!(
+                    window_b = format_args!("{address:#x}"),
+                    window_a = format_args!("{at:#x}"),
+                    plane,
+                    set,
+                    object_at_window_a = crate::resource::with_textures_at(at as u64, |found| !found.is_empty()),
+                    "texture events: a video plane written back with no texture the title fills at its address"
+                );
+            }
+            return;
         }
-        return;
-    }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
-        add(VIDEO_PLANES, 1);
-    }
+        if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+            add(VIDEO_PLANES, 1);
+        }
+    });
 }
 
 /// Whether `resource`'s host copy gets its contents at the title's events
@@ -6144,6 +6197,25 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod abandon_read_tests {
+    use super::{Bytes, abandon_read};
+
+    #[test]
+    fn a_panicked_read_is_done_with_no_copy_and_nothing_else_changes() {
+        let mut reading = Bytes::Reading;
+        abandon_read(&mut reading);
+        assert!(matches!(reading, Bytes::Read(None, 0)), "the drain goes without it, and does not read it again");
+        // A read that settled before the panic, or a release, is left as it is.
+        let mut dropped = Bytes::Dropped;
+        abandon_read(&mut dropped);
+        assert!(matches!(dropped, Bytes::Dropped));
+        let mut waiting = Bytes::Waiting;
+        abandon_read(&mut waiting);
+        assert!(matches!(waiting, Bytes::Waiting));
     }
 }
 
