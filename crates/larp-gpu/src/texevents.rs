@@ -630,10 +630,20 @@ impl EarlyTrack {
     }
 
     pub(crate) fn made(&self, undrained: &Undrained) {
-        if self.0.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, Relaxed, Relaxed).is_ok() {
+        if self
+            .0
+            .fetch_update(Relaxed, Relaxed, |s| {
+                matches!(s, 0 | EARLY_GIVEN).then_some(EARLY_UNDRAINED)
+            })
+            .is_ok()
+        {
             let now = undrained.now.fetch_add(1, Relaxed) + 1;
             undrained.most.fetch_max(now, Relaxed);
         }
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.0.load(Relaxed) == EARLY_DONE
     }
 
     pub(crate) fn dealt_with(&self) {
@@ -849,6 +859,10 @@ impl Hosted {
 
     pub(crate) fn early_dealt_with(&self) {
         self.early_state.dealt_with();
+    }
+
+    pub(crate) fn early_done(&self) -> bool {
+        self.early_state.is_done()
     }
 
     fn early_drained(&self) {
@@ -3523,7 +3537,9 @@ pub(crate) fn handle_released(handle: u64) {
 /// texture at a handle with no entry yet (its first: no older texture to
 /// show; the records written before it are its creation view, null).
 /// Either way a staged view of the handle is made again at its next use.
-pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) {
+/// Returns `true` when the new texture waited behind an already-shown entry
+/// (so draining its `Op::Shows` can safely be deferred by a frame).
+pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>) -> bool {
     let serial = SERIAL.fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     let replaced = with_registry(|r| {
@@ -3560,6 +3576,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     if replaced {
         told(handle);
     }
+    !replaced
 }
 
 /// Batched counterpart for drains that sent copies for `shows` ahead of their
@@ -6300,5 +6317,44 @@ mod arena_tests {
         assert_eq!(s1, s2);
         assert!(s1 < 4);
         assert_eq!(super::texevent_shard_for(0x1234_5000, 1), 0);
+    }
+
+    #[test]
+    fn early_track_counts_given_and_direct_creations_without_double_counting() {
+        use super::{Early, EarlyTrack, MadeEarly, Undrained, make_early_counted};
+
+        let undrained = Undrained::new();
+
+        // Queued via give() first, then made once; drained() returns now to 0.
+        let given_early = Early::new();
+        let given_track = EarlyTrack::default();
+        assert!(given_track.give());
+        assert_eq!(make_early_counted(&given_early, &given_track, &undrained, || Some(1u32)), MadeEarly::Made);
+        assert_eq!(undrained.get(), (1, 1));
+        assert_eq!(make_early_counted(&given_early, &given_track, &undrained, || Some(2u32)), MadeEarly::Already);
+        given_track.made(&undrained);
+        assert_eq!(undrained.get(), (1, 1));
+        given_track.drained(&undrained);
+        assert!(given_track.is_done());
+        assert_eq!(undrained.get(), (0, 1));
+
+        // Direct creation without give() (e.g. mip_early worker) is also counted and drained.
+        let direct_early = Early::new();
+        let direct_track = EarlyTrack::default();
+        assert_eq!(make_early_counted(&direct_early, &direct_track, &undrained, || Some(3u32)), MadeEarly::Made);
+        assert_eq!(undrained.get(), (1, 1));
+        direct_track.made(&undrained);
+        assert_eq!(undrained.get(), (1, 1));
+        direct_track.drained(&undrained);
+        assert!(direct_track.is_done());
+        assert_eq!(undrained.get(), (0, 1));
+
+        // Already EARLY_DONE never increments undrained.
+        let done_track = EarlyTrack::default();
+        assert!(done_track.give());
+        done_track.dealt_with();
+        assert!(done_track.is_done());
+        done_track.made(&undrained);
+        assert_eq!(undrained.get(), (0, 1));
     }
 }

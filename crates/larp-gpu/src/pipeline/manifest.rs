@@ -155,6 +155,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_LAZY_DEPTH_PLANES",
+    "LARP_MIP_EARLY",
+    "LARP_MIPS_FRAME_MAX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
