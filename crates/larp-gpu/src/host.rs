@@ -1758,6 +1758,51 @@ pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// `LARP_PREP_BREAKDOWN=1`：提交准备各阶段微秒统计（默认关闭，仅一次 `OnceLock` 判断）。
+fn prep_breakdown_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PREP_BREAKDOWN").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+const PREP_BREAKDOWN_SLOTS: usize = 7;
+/// 顺序：AskOnce、Steps、Preludes、Snapshots、Send、CardBefore、Execute。
+static PREP_BREAKDOWN_US: [std::sync::atomic::AtomicU64; PREP_BREAKDOWN_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PREP_BREAKDOWN_SLOTS];
+
+/// 提交准备阶段切换计时器（仅在 `LARP_PREP_BREAKDOWN=1` 时构造）。
+struct PrepBreakdown {
+    since: std::time::Instant,
+    phase: Option<usize>,
+}
+
+impl PrepBreakdown {
+    fn start() -> Option<Self> {
+        prep_breakdown_enabled().then(|| Self { since: std::time::Instant::now(), phase: None })
+    }
+
+    #[inline]
+    fn to(&mut self, phase: Option<usize>) {
+        let now = std::time::Instant::now();
+        if let Some(cur) = self.phase {
+            PREP_BREAKDOWN_US[cur].fetch_add(now.duration_since(self.since).as_micros() as u64, Ordering::Relaxed);
+        }
+        self.phase = phase;
+        self.since = now;
+    }
+}
+
+#[inline]
+fn prep_breakdown_to(bd: &mut Option<PrepBreakdown>, phase: Option<usize>) {
+    if let Some(bd) = bd.as_mut() {
+        bd.to(phase);
+    }
+}
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 最近 8 帧慢 Present（>55ms）滑动位图，任意 8 帧内出现 >= 2 次慢 Present 即触发 15ms 超时排空熔断，
 /// 彻底覆盖连续慢帧及 2x/3x/4x/6x 各种“1 慢 + N 快”周期性雪崩，同时避免重度场景误触。
@@ -5679,14 +5724,32 @@ enum Planned {
     Wait(usize, usize, usize),
 }
 
+/// `plan_card_order` 的步骤项（线程本地缓冲复用）。
+struct PlanItem {
+    list: usize,
+    step_idx: usize,
+    at: usize,
+    kind: u8,
+    from: usize,
+    to: usize,
+    src: usize,
+    shadow_ptr: usize,
+}
+
 thread_local! {
     /// The card copies of the submission the thread prepares, sent in a
     /// list of their own right behind the send-up of host copies' changes
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
+    /// `plan_card_order` 每提交复用的临时缓冲，消除每帧重复堆分配。
+    static PLAN_ITEMS: std::cell::RefCell<Vec<PlanItem>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLAN_GPU_WRITES: std::cell::RefCell<FastMap<usize, Vec<(usize, usize, usize)>>> =
+        std::cell::RefCell::new(FastMap::default());
+    static PLAN_READS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLAN_WRITES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5730,7 +5793,7 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
-    PLANNED.with(|p| p.borrow_mut().clear());
+    PLANNED.with(|p| p.borrow_mut().reuse());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
@@ -5761,21 +5824,14 @@ fn plan_card_order(runs: &[&HostList]) {
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
     // writes, 5 a step that may write title memory anywhere.
-    struct Item {
-        list: usize,
-        step_idx: usize,
-        at: usize,
-        kind: u8,
-        from: usize,
-        to: usize,
-        src: usize,
-        shadow_ptr: usize,
-    }
-    let mut items: Vec<Item> = Vec::new();
+    let mut items = PLAN_ITEMS.with(|c| c.take());
+    items.reuse();
+    let mut gpu_writes = PLAN_GPU_WRITES.with(|c| c.take());
+    gpu_writes.reuse();
     for (i, list) in runs.iter().enumerate() {
         for (step_idx, step) in list.deferred().copies.iter().enumerate() {
             let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow_ptr| Item {
+            let item = |kind, from, len, src, shadow_ptr| PlanItem {
                 list: i,
                 step_idx,
                 at,
@@ -5801,7 +5857,6 @@ fn plan_card_order(runs: &[&HostList]) {
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
     // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for t in items.iter().filter(|t| t.kind == 4 && t.shadow_ptr != 0) {
         gpu_writes.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
     }
@@ -5811,6 +5866,8 @@ fn plan_card_order(runs: &[&HostList]) {
     // A step that may write title memory anywhere settles the submission
     // whatever is planned.
     if items.iter().any(|t| t.kind == 5) {
+        PLAN_ITEMS.with(|c| *c.borrow_mut() = items);
+        PLAN_GPU_WRITES.with(|c| *c.borrow_mut() = gpu_writes);
         return;
     }
     if fill_late() {
@@ -5827,11 +5884,12 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
-    let mut reads: Vec<usize> = Vec::new();
-    let mut writes: Vec<usize> = Vec::new();
+    let mut reads = PLAN_READS.with(|c| c.take());
+    reads.reuse();
+    let mut writes = PLAN_WRITES.with(|c| c.take());
+    writes.reuse();
     fn take(reads: &mut Vec<usize>, writes: &mut Vec<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
@@ -5858,9 +5916,15 @@ fn plan_card_order(runs: &[&HostList]) {
                     // on the CPU takes them as they were before all lists).
                     && !shaders_write(owner, t.list, src, src + len)
                 {
-                    plan.insert(t.at, Planned::Fill(shadow, chunk, at, from, t.list, src, src + len));
+                    let fill = Planned::Fill(shadow, chunk, at, from, t.list, src, src + len);
+                    PLANNED.with(|p| {
+                        p.borrow_mut().insert(t.at, fill);
+                    });
                 } else {
-                    plan.insert(t.at, Planned::Wait(t.list, src, src + len));
+                    let wait = Planned::Wait(t.list, src, src + len);
+                    PLANNED.with(|p| {
+                        p.borrow_mut().insert(t.at, wait);
+                    });
                 }
             }
             0 if copy_late() && card => {
@@ -5946,7 +6010,9 @@ fn plan_card_order(runs: &[&HostList]) {
                 say_blocked_copy(runs[t.list], dst, src, len, &by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
-                        plan.insert(t.at, p);
+                        PLANNED.with(|cell| {
+                            cell.borrow_mut().insert(t.at, p);
+                        });
                     }
                     Err(_) => {
                         CARD_ORDER[2].fetch_add(1, Ordering::Relaxed);
@@ -6001,7 +6067,9 @@ fn plan_card_order(runs: &[&HostList]) {
                 say_blocked_refresh(&copy, from, to, &by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
-                        plan.insert(t.at, p);
+                        PLANNED.with(|cell| {
+                            cell.borrow_mut().insert(t.at, p);
+                        });
                     }
                     Err(_) => {
                         CARD_ORDER[5].fetch_add(1, Ordering::Relaxed);
@@ -6011,7 +6079,10 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
-    PLANNED.with(|p| *p.borrow_mut() = plan);
+    PLAN_ITEMS.with(|c| *c.borrow_mut() = items);
+    PLAN_GPU_WRITES.with(|c| *c.borrow_mut() = gpu_writes);
+    PLAN_READS.with(|c| *c.borrow_mut() = reads);
+    PLAN_WRITES.with(|c| *c.borrow_mut() = writes);
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -10872,6 +10943,7 @@ impl Host {
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
+        let mut prep_bd = PrepBreakdown::start();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11041,6 +11113,7 @@ impl Host {
             self.signal_copies();
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        prep_breakdown_to(&mut prep_bd, Some(0));
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
@@ -11120,6 +11193,7 @@ impl Host {
             SUBMIT_RANGES.set(ranges);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        prep_breakdown_to(&mut prep_bd, None);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
@@ -11139,6 +11213,7 @@ impl Host {
         });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            prep_breakdown_to(&mut prep_bd, Some(1));
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -11163,6 +11238,7 @@ impl Host {
             list.run_deferred(&mut batch);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            prep_breakdown_to(&mut prep_bd, Some(2));
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {
                 firsts.push(lists.len());
@@ -11240,8 +11316,10 @@ impl Host {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        prep_breakdown_to(&mut prep_bd, None);
         batch.flush();
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
+        prep_breakdown_to(&mut prep_bd, Some(3));
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
@@ -11271,6 +11349,7 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        prep_breakdown_to(&mut prep_bd, Some(4));
         self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
@@ -11350,6 +11429,7 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        prep_breakdown_to(&mut prep_bd, Some(5));
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
@@ -11409,6 +11489,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            prep_breakdown_to(&mut prep_bd, Some(6));
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11445,6 +11526,7 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
+            prep_breakdown_to(&mut prep_bd, None);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -11527,6 +11609,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         crate::submitzones::to(crate::submitzones::Place::Sync);
+        prep_breakdown_to(&mut prep_bd, None);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
@@ -15353,6 +15436,22 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            if prep_breakdown_enabled() {
+                let us = PREP_BREAKDOWN_US
+                    .each_ref()
+                    .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+                tracing::info!(
+                    "prep breakdown per frame (ms): AskOnce {:.2}, Steps {:.2}, Preludes {:.2}, Snapshots {:.2}, \
+                     Send {:.2}, CardBefore {:.2}, Execute {:.2}",
+                    us[0],
+                    us[1],
+                    us[2],
+                    us[3],
+                    us[4],
+                    us[5],
+                    us[6],
+                );
+            }
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

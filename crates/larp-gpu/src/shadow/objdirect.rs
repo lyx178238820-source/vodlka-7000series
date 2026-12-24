@@ -9,9 +9,9 @@
 //! Large ring/pool buffer objects (such as the two multi-MiB rings kept locked
 //! across the render frame) are partitioned into [`STRIPE`] (4 KiB) stripes,
 //! each with its own `[last_queued_sub, first_sub_seeing_direct]` marks and a
-//! 256-bit `blake3` content hash of the bytes last sent to the GPU. At a close
-//! or open-use upload:
-//! - Stripes whose title bytes match the last sent `blake3` hash are skipped
+//! 128-bit non-cryptographic content fingerprint of the bytes last sent to the
+//! GPU. At a close or open-use upload:
+//! - Stripes whose title bytes match the last sent fingerprint are skipped
 //!   (0 PCIe WC writes, 0 staging bytes, 0 GPU `CopyBufferRegion` copies).
 //! - Changed stripes whose own marks are free are written directly in place
 //!   into the mapped `GPU_UPLOAD` buffer (coalesced into contiguous WC copies).
@@ -80,10 +80,66 @@ pub(super) fn with_snapshot<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R 
     })
 }
 
-/// Cryptographic 256-bit content hash over a stripe (SIMD-accelerated via `blake3`).
+/// 极速 128-bit 非密码学内容指纹：4 路独立 `u64` 累加器每次吞吐 32 字节，
+/// 处理剩余 8 字节块与尾部字节，混入长度后经两轮 SplitMix64 终结混合。
 #[inline]
-pub(super) fn hash_stripe(bytes: &[u8]) -> blake3::Hash {
-    blake3::hash(bytes)
+pub(super) fn hash_stripe(bytes: &[u8]) -> [u64; 2] {
+    const M0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const M1: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const M2: u64 = 0x1656_67b1_9e37_79f9;
+    const M3: u64 = 0x85eb_ca77_c2b2_ae63;
+
+    let mut a = 0x243f_6a88_85a3_08d3u64;
+    let mut b = 0x1319_8a2e_0370_7344u64;
+    let mut c = 0xa409_3822_299f_31d0u64;
+    let mut d = 0x082e_fa98_ec4e_6c89u64;
+
+    let mut chunks = bytes.chunks_exact(32);
+    for chunk in &mut chunks {
+        let x0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let x1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let x2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let x3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        a = (a ^ x0).wrapping_mul(M0).rotate_left(31);
+        b = (b ^ x1).wrapping_mul(M1).rotate_left(29);
+        c = (c ^ x2).wrapping_mul(M2).rotate_left(37);
+        d = (d ^ x3).wrapping_mul(M3).rotate_left(23);
+    }
+
+    let mut rest = chunks.remainder();
+    let mut lane = 0usize;
+    while rest.len() >= 8 {
+        let (word, tail) = rest.split_at(8);
+        let x = u64::from_le_bytes(word.try_into().unwrap());
+        match lane & 3 {
+            0 => a = (a ^ x).wrapping_mul(M0).rotate_left(31),
+            1 => b = (b ^ x).wrapping_mul(M1).rotate_left(29),
+            2 => c = (c ^ x).wrapping_mul(M2).rotate_left(37),
+            _ => d = (d ^ x).wrapping_mul(M3).rotate_left(23),
+        }
+        lane += 1;
+        rest = tail;
+    }
+    let mut tail = 0u64;
+    for (i, &byte) in rest.iter().enumerate() {
+        tail |= u64::from(byte) << (i * 8);
+    }
+
+    let len = bytes.len() as u64;
+    let x = a ^ b.rotate_left(13) ^ c.rotate_left(29) ^ d.rotate_left(47)
+        ^ len ^ tail.rotate_left(11);
+    let y = a.rotate_left(17) ^ b.rotate_left(41) ^ c.rotate_left(7) ^ d.rotate_left(53)
+        ^ len.wrapping_mul(M0) ^ tail;
+    [splitmix64(splitmix64(x)), splitmix64(splitmix64(y))]
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 fn parse_striped(value: Option<&str>) -> bool {
@@ -101,9 +157,11 @@ pub(super) fn striped_enabled() -> bool {
     })
 }
 
-/// Per-object writer serialization and last-sent stripe content hashes.
+/// Per-object writer serialization and last-sent stripe content fingerprints.
 pub(super) struct DirectState {
-    hashes: Box<[Option<blake3::Hash>]>,
+    hashes: Box<[Option<[u64; 2]>]>,
+    /// 每次写入 `hashes` 后自增，用于两阶段关闭检测并发版本漂移。
+    version: u64,
 }
 
 impl DirectState {
@@ -118,6 +176,7 @@ impl DirectState {
             let end = (start + STRIPE).min(bytes.len());
             *slot = Some(hash_stripe(&bytes[start..end]));
         }
+        self.version = self.version.wrapping_add(1);
     }
 }
 
@@ -143,7 +202,7 @@ impl Direct {
             map: map as usize,
             len,
             marks: marks.into_boxed_slice(),
-            state: Mutex::new(DirectState { hashes }),
+            state: Mutex::new(DirectState { hashes, version: 0 }),
         }
     }
 
@@ -312,11 +371,13 @@ fn push_run(runs: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     }
 }
 
-/// Reusable classification buffers for [`Direct::classify_stripes`].
+/// Reusable classification buffers for [`Direct::classify_stripes`] and
+/// [`close_striped`]（线程本地复用，避免每次 close 重新分配 4 个 `Vec`）。
 #[derive(Default)]
 struct StripePlan {
-    direct_stripes: Vec<(usize, blake3::Hash)>,
-    queued_stripes: Vec<(usize, blake3::Hash)>,
+    dirty_stripes: Vec<(usize, [u64; 2])>,
+    direct_stripes: Vec<(usize, [u64; 2])>,
+    queued_stripes: Vec<(usize, [u64; 2])>,
     direct_runs: Vec<(usize, usize)>,
     queued_runs: Vec<(usize, usize)>,
     skipped_bytes: u64,
@@ -326,6 +387,7 @@ struct StripePlan {
 
 impl StripePlan {
     fn clear(&mut self) {
+        self.dirty_stripes.clear();
         self.direct_stripes.clear();
         self.queued_stripes.clear();
         self.direct_runs.clear();
@@ -334,6 +396,21 @@ impl StripePlan {
         self.direct_bytes = 0;
         self.queued_bytes = 0;
     }
+
+    /// 仅清空阶段 2 的分类结果，保留阶段 1 已计算的 `dirty_stripes` 与 `skipped_bytes`。
+    fn clear_classification(&mut self) {
+        self.direct_stripes.clear();
+        self.queued_stripes.clear();
+        self.direct_runs.clear();
+        self.queued_runs.clear();
+        self.direct_bytes = 0;
+        self.queued_bytes = 0;
+    }
+}
+
+thread_local! {
+    /// 每个翻译线程复用的 stripe 分类缓冲。
+    static STRIPE_PLAN: RefCell<StripePlan> = RefCell::new(StripePlan::default());
 }
 
 /// Maps coalesced queued destination runs `[run_start, run_end)` onto contiguous
@@ -349,9 +426,67 @@ fn queued_send_ranges(base_offset: u64, queued_runs: &[(usize, usize)]) -> impl 
 }
 
 impl Direct {
+    /// 阶段 1：扫描全部 4 KiB stripe，仅记录指纹与已发送指纹不同的脏块。
+    /// 调用方必须只持有 `direct.lock()`（绝不持有 `OWNED_SENDS`）。
+    fn scan_dirty_stripes(&self, state: &DirectState, snap: &[u8], plan: &mut StripePlan) {
+        plan.dirty_stripes.clear();
+        plan.skipped_bytes = 0;
+        let len = snap.len();
+        for s in 0..self.marks.len() {
+            let start = s * STRIPE;
+            if start >= len {
+                break;
+            }
+            let end = (start + STRIPE).min(len);
+            let h = hash_stripe(&snap[start..end]);
+            if state.hashes[s] == Some(h) {
+                plan.skipped_bytes += (end - start) as u64;
+            } else {
+                plan.dirty_stripes.push((s, h));
+            }
+        }
+    }
+
+    /// 阶段 2：仅对已确认的脏块按 marks 与 `(finished, cut, post_cut)` 分类。
+    fn classify_dirty_stripes(
+        &self,
+        dirty: &[(usize, [u64; 2])],
+        len: usize,
+        finished: u64,
+        cut: u64,
+        post_cut: bool,
+        plan: &mut StripePlan,
+    ) {
+        plan.clear_classification();
+        for &(s, h) in dirty {
+            let start = s * STRIPE;
+            if start >= len {
+                break;
+            }
+            let end = (start + STRIPE).min(len);
+            let can_direct = !post_cut
+                && crate::heapfeed::direct_may_write(
+                    self.marks[s][0].load(Relaxed),
+                    self.marks[s][1].load(Relaxed),
+                    finished,
+                    cut,
+                );
+            if can_direct {
+                plan.direct_stripes.push((s, h));
+                push_run(&mut plan.direct_runs, start, end);
+                plan.direct_bytes += (end - start) as u64;
+            } else {
+                plan.queued_stripes.push((s, h));
+                push_run(&mut plan.queued_runs, start, end);
+                plan.queued_bytes += (end - start) as u64;
+            }
+        }
+    }
+
     /// Classifies every 4 KiB stripe of `snap` into unchanged-skipped, direct
     /// in-place WC writes, or queued sub-range GPU copies without mutating
     /// marks or hashes.
+    #[cfg(test)]
     fn classify_stripes(
         &self,
         state: &DirectState,
@@ -394,6 +529,15 @@ impl Direct {
     }
 }
 
+/// 全未变短路：记录 sent 计数并返回，全程不触碰 `OWNED_SENDS`。
+fn finish_skipped_close(object: &crate::bufobj::Object, snap: &[u8], skipped_bytes: u64) {
+    crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
+    COUNTS[4].fetch_add(1, Relaxed);
+    if skipped_bytes > 0 {
+        COUNTS[5].fetch_add(skipped_bytes, Relaxed);
+    }
+}
+
 /// Striped dirty-tracked close/open-use upload for a `LARP_OBJECT_DIRECT`
 /// buffer object. Returns `true` when handled (skip, direct, queued sub-ranges,
 /// or OOM reported); returns `false` if this shadow is not a direct object or
@@ -410,118 +554,154 @@ pub(super) fn close_striped(shadow: &Arc<Shadow>) -> bool {
     let mut made: Option<crate::staging::Made> = None;
 
     with_snapshot(len, |snap| {
-        let mut plan = StripePlan::default();
+        STRIPE_PLAN.with(|cell| {
+            let mut plan = cell.borrow_mut();
+            plan.clear();
 
-        loop {
-            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-            let mut state = direct.lock();
-            let (finished, cut, post_cut) =
-                (crate::host::finished(), crate::heapfeed::direct_cut(), crate::heapfeed::post_cut());
+            // 阶段 1：仅持 `direct.lock()` 读取标题内存并扫描脏块，绝不触碰全局 `OWNED_SENDS`。
+            let mut seen_version = {
+                let state = direct.lock();
+                if !crate::host::read_title(object.start as *const u8, snap) {
+                    snap.fill(0);
+                }
+                direct.scan_dirty_stripes(&state, snap, &mut plan);
+                state.version
+            };
 
-            if !crate::host::read_title(object.start as *const u8, snap) {
-                snap.fill(0);
+            // 全量未变化极速短路：全程零次获取 `OWNED_SENDS`。
+            if plan.dirty_stripes.is_empty() {
+                finish_skipped_close(object, snap, plan.skipped_bytes);
+                return;
             }
 
-            direct.classify_stripes(&state, snap, finished, cut, post_cut, &mut plan);
+            // 阶段 2：仅有脏块时按严格锁序 `OWNED_SENDS -> direct.lock()` 进入。
+            loop {
+                let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = direct.lock();
+                let (finished, cut, post_cut) =
+                    (crate::host::finished(), crate::heapfeed::direct_cut(), crate::heapfeed::post_cut());
 
-            // Cut one contiguous staging piece for all queued runs BEFORE
-            // mutating any marks or hashes so an arena-growth retry is atomic.
-            if plan.queued_bytes > 0 {
-                match sends.staging.cut_from(plan.queued_bytes, &mut made) {
-                    Ok(piece) => {
-                        let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-                        for (send_offset, at, run_len) in queued_send_ranges(offset, &plan.queued_runs) {
-                            let cursor = (send_offset - offset) as usize;
-                            // SAFETY: `piece` holds `plan.queued_bytes` bytes; `cursor + run_len <= plan.queued_bytes`.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    snap.as_ptr().add(at as usize),
-                                    data.add(cursor),
-                                    run_len as usize,
-                                );
-                            }
-                            sends.sends.push(OwnedSend {
-                                copy: shadow.clone(),
-                                upload: upload.clone(),
-                                offset: send_offset,
-                                at,
-                                len: run_len,
-                                arena,
-                            });
-                        }
-                        for &(s, h) in &plan.queued_stripes {
-                            direct.marks[s][0].store(PENDING, Relaxed);
-                            state.hashes[s] = Some(h);
-                        }
-                        OWNED_WAITING.store(true, Release);
-                    }
-                    Err(want) => {
+                // 版本漂移（罕见的并发 close 同对象）：用当前 snap 原地重算脏块。
+                if state.version != seen_version {
+                    direct.scan_dirty_stripes(&state, snap, &mut plan);
+                    seen_version = state.version;
+                    if plan.dirty_stripes.is_empty() {
+                        let skipped = plan.skipped_bytes;
                         drop(state);
                         drop(sends);
-                        drop(made.take());
-                        match want.make() {
-                            Some(m) => {
-                                made = Some(m);
-                                continue;
+                        finish_skipped_close(object, snap, skipped);
+                        return;
+                    }
+                }
+
+                let dirty = std::mem::take(&mut plan.dirty_stripes);
+                direct.classify_dirty_stripes(&dirty, snap.len(), finished, cut, post_cut, &mut plan);
+                plan.dirty_stripes = dirty;
+
+                // 在修改任何 marks/hashes 之前先为所有 queued runs 切一整段
+                // staging，保证 arena 扩容重试的原子性。
+                if plan.queued_bytes > 0 {
+                    match sends.staging.cut_from(plan.queued_bytes, &mut made) {
+                        Ok(piece) => {
+                            let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                            for (send_offset, at, run_len) in queued_send_ranges(offset, &plan.queued_runs) {
+                                let cursor = (send_offset - offset) as usize;
+                                // SAFETY: `piece` holds `plan.queued_bytes` bytes; `cursor + run_len <= plan.queued_bytes`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        snap.as_ptr().add(at as usize),
+                                        data.add(cursor),
+                                        run_len as usize,
+                                    );
+                                }
+                                sends.sends.push(OwnedSend {
+                                    copy: shadow.clone(),
+                                    upload: upload.clone(),
+                                    offset: send_offset,
+                                    at,
+                                    len: run_len,
+                                    arena,
+                                });
                             }
-                            None => {
-                                super::no_upload(shadow);
-                                return;
+                            for &(s, h) in &plan.queued_stripes {
+                                direct.marks[s][0].store(PENDING, Relaxed);
+                                state.hashes[s] = Some(h);
+                            }
+                            OWNED_WAITING.store(true, Release);
+                        }
+                        Err(want) => {
+                            drop(state);
+                            drop(sends);
+                            drop(made.take());
+                            match want.make() {
+                                Some(m) => {
+                                    made = Some(m);
+                                    continue;
+                                }
+                                None => {
+                                    super::no_upload(shadow);
+                                    return;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Publish direct-stripe marks & hashes and enter the write epoch
-            // under `OWNED_SENDS`, then drop `OWNED_SENDS` before WC PCIe copies.
-            if plan.direct_bytes > 0 {
-                for &(s, h) in &plan.direct_stripes {
-                    direct.marks[s][1].fetch_max(cut + 1, Relaxed);
-                    state.hashes[s] = Some(h);
-                }
-                let epoch = WriteEpoch::enter();
-                drop(sends);
-                drop(made);
-                #[cfg(feature = "diagnostics")]
-                check::written(shadow);
-                for &(run_start, run_end) in &plan.direct_runs {
-                    // SAFETY: `direct.map` maps `len` bytes and `state` serializes writers.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            snap.as_ptr().add(run_start),
-                            (direct.map + run_start) as *mut u8,
-                            run_end - run_start,
-                        );
+                // 发布 direct-stripe marks 与 hashes；在 `OWNED_SENDS` 下进入
+                // 写 epoch，随后释放 `OWNED_SENDS` 再执行 WC PCIe 拷贝。
+                if plan.direct_bytes > 0 {
+                    for &(s, h) in &plan.direct_stripes {
+                        direct.marks[s][1].fetch_max(cut + 1, Relaxed);
+                        state.hashes[s] = Some(h);
                     }
                 }
-                drop(epoch);
-                crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
-                drop(state);
-            } else {
-                crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
-                drop(state);
-                drop(sends);
-                drop(made);
-            }
+                if plan.direct_bytes > 0 || plan.queued_bytes > 0 {
+                    state.version = state.version.wrapping_add(1);
+                }
+                if plan.direct_bytes > 0 {
+                    let epoch = WriteEpoch::enter();
+                    drop(sends);
+                    drop(made);
+                    #[cfg(feature = "diagnostics")]
+                    check::written(shadow);
+                    for &(run_start, run_end) in &plan.direct_runs {
+                        // SAFETY: `direct.map` maps `len` bytes and `state` serializes writers.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                snap.as_ptr().add(run_start),
+                                (direct.map + run_start) as *mut u8,
+                                run_end - run_start,
+                            );
+                        }
+                    }
+                    drop(epoch);
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
+                    drop(state);
+                } else {
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, snap);
+                    drop(state);
+                    drop(sends);
+                    drop(made);
+                }
 
-            // Telemetry: track exact byte totals across direct, queued, and unchanged-skipped.
-            if plan.skipped_bytes > 0 {
-                COUNTS[5].fetch_add(plan.skipped_bytes, Relaxed);
+                // Telemetry: track exact byte totals across direct, queued, and unchanged-skipped.
+                if plan.skipped_bytes > 0 {
+                    COUNTS[5].fetch_add(plan.skipped_bytes, Relaxed);
+                }
+                if plan.direct_bytes > 0 {
+                    COUNTS[0].fetch_add(1, Relaxed);
+                    COUNTS[1].fetch_add(plan.direct_bytes, Relaxed);
+                }
+                if plan.queued_bytes > 0 {
+                    COUNTS[2].fetch_add(1, Relaxed);
+                    COUNTS[3].fetch_add(plan.queued_bytes, Relaxed);
+                }
+                if plan.direct_bytes == 0 && plan.queued_bytes == 0 {
+                    COUNTS[4].fetch_add(1, Relaxed);
+                }
+                return;
             }
-            if plan.direct_bytes > 0 {
-                COUNTS[0].fetch_add(1, Relaxed);
-                COUNTS[1].fetch_add(plan.direct_bytes, Relaxed);
-            }
-            if plan.queued_bytes > 0 {
-                COUNTS[2].fetch_add(1, Relaxed);
-                COUNTS[3].fetch_add(plan.queued_bytes, Relaxed);
-            }
-            if plan.direct_bytes == 0 && plan.queued_bytes == 0 {
-                COUNTS[4].fetch_add(1, Relaxed);
-            }
-            return;
-        }
+        });
     });
     true
 }
@@ -693,8 +873,8 @@ mod tests {
             11,
         ));
 
-        // 256-bit blake3 hash detects single-bit changes anywhere in a stripe, and
-        // `DirectState::record_full` tracks each stripe independently.
+        // 128-bit 非密码学指纹检测 stripe 内任意单 bit 改动，且
+        // `DirectState::record_full` 独立跟踪每个 stripe。
         let mut slice = vec![0x5Au8; 2 * STRIPE + 123];
         let mut st = direct.lock();
         st.record_full(&slice);
@@ -768,5 +948,182 @@ mod tests {
                 (1024 + (2 * STRIPE) as u64, (3 * STRIPE) as u64, (STRIPE + 512) as u64),
             ]
         );
+    }
+
+    static CLOSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[repr(C)]
+    struct FakeVtbl {
+        query_interface: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *const windows::core::GUID,
+            *mut *mut std::ffi::c_void,
+        ) -> windows::core::HRESULT,
+        add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+        release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    }
+    unsafe extern "system" fn fake_qi(
+        _: *mut std::ffi::c_void,
+        _: *const windows::core::GUID,
+        _: *mut *mut std::ffi::c_void,
+    ) -> windows::core::HRESULT {
+        windows::Win32::Foundation::E_NOINTERFACE
+    }
+    unsafe extern "system" fn fake_add_ref(_: *mut std::ffi::c_void) -> u32 {
+        1
+    }
+    unsafe extern "system" fn fake_release(_: *mut std::ffi::c_void) -> u32 {
+        0
+    }
+    static FAKE_VTBL: FakeVtbl = FakeVtbl {
+        query_interface: fake_qi,
+        add_ref: fake_add_ref,
+        release: fake_release,
+    };
+    #[repr(C)]
+    struct FakeCom(*const FakeVtbl);
+    unsafe impl Sync for FakeCom {}
+    static FAKE_COM: FakeCom = FakeCom(&FAKE_VTBL);
+
+    fn fake_resource() -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+        use windows::core::Interface;
+        // SAFETY: 假 COM 对象拥有合法的 IUnknown 兼容 vtable，Release 为空操作。
+        unsafe {
+            windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw(
+                std::ptr::from_ref(&FAKE_COM).cast_mut().cast(),
+            )
+        }
+    }
+
+    /// 测试用 direct 对象：`title` 是可读的标题内存，`map` 是 CPU 映射副本。
+    struct Fixture {
+        title: Vec<u8>,
+        map: Vec<u8>,
+        shadow: Arc<Shadow>,
+    }
+
+    fn fixture(len: usize) -> Fixture {
+        let title = vec![0x5Au8; len];
+        let map = vec![0u8; len];
+        let start = title.as_ptr() as usize;
+        let mut shadow = Shadow::new(
+            fake_resource(),
+            std::ptr::null_mut(),
+            0,
+            start as u64,
+            len as u64,
+        );
+        let object = crate::bufobj::Object::new(
+            start,
+            len,
+            0,
+            0,
+            crate::bufobj::Heap::WcHeap,
+            false,
+            false,
+        );
+        shadow.uploaded = Some(object);
+        shadow.object_direct = Some(Box::new(Direct::new(map.as_ptr() as *mut u8, len)));
+        Fixture { title, map, shadow: Arc::new(shadow) }
+    }
+
+    #[test]
+    fn fingerprint_detects_single_bit_changes() {
+        let mut data = vec![0u8; 3 * STRIPE + 77];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let base = hash_stripe(&data);
+        for &pos in &[0usize, 1, 7, 8, 31, 32, STRIPE, data.len() - 1] {
+            data[pos] ^= 1;
+            assert_ne!(hash_stripe(&data), base, "flip at {pos} must change fingerprint");
+            data[pos] ^= 1;
+        }
+        assert_ne!(hash_stripe(&data[..0]), hash_stripe(&data[..1]));
+        assert_ne!(hash_stripe(&data[..8]), hash_stripe(&data[..9]));
+        assert_ne!(hash_stripe(&data[..31]), hash_stripe(&data[..32]));
+    }
+
+    #[test]
+    fn close_striped_short_circuits_without_touching_owned_sends_when_unchanged() {
+        let _serial = CLOSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = fixture(2 * STRIPE);
+        let direct = fixture.shadow.object_direct.as_deref().unwrap();
+        {
+            let mut st = direct.lock();
+            st.record_full(&fixture.title);
+        }
+        let version = direct.lock().version;
+        // 持住全局 `OWNED_SENDS`：全未变路径若尝试加锁会阻塞并被超时捕获。
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shadow = fixture.shadow.clone();
+        let worker = std::thread::spawn(move || {
+            let handled = close_striped(&shadow);
+            let _ = tx.send(handled);
+        });
+        let handled = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("close_striped 全未变路径不得获取 OWNED_SENDS");
+        assert!(handled);
+        drop(sends);
+        worker.join().unwrap();
+        assert_eq!(direct.lock().version, version);
+        assert!(fixture.map.iter().all(|&b| b == 0), "unchanged close must not write the map");
+    }
+
+    #[test]
+    fn close_striped_writes_single_changed_stripe() {
+        let _serial = CLOSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fixture = fixture(2 * STRIPE);
+        let direct = fixture.shadow.object_direct.as_deref().unwrap();
+        let version_before = {
+            let mut st = direct.lock();
+            st.record_full(&fixture.title);
+            st.version
+        };
+        fixture.title[STRIPE + 7] ^= 1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(close_striped(&fixture.shadow));
+            if &fixture.map[STRIPE..] == &fixture.title[STRIPE..] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "close_striped 未在时限内完成直接写入（可能被并发 post_cut 窗口阻塞）"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(fixture.map[..STRIPE].iter().all(|&b| b == 0));
+        let st = direct.lock();
+        assert_eq!(st.hashes[0], Some(hash_stripe(&fixture.title[..STRIPE])));
+        assert_eq!(st.hashes[1], Some(hash_stripe(&fixture.title[STRIPE..])));
+        assert_eq!(st.version, version_before.wrapping_add(1));
+    }
+
+    #[test]
+    fn stage2_version_drift_rescans_and_short_circuits() {
+        let _serial = CLOSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = fixture(2 * STRIPE);
+        let direct = fixture.shadow.object_direct.as_deref().unwrap();
+        // 初始 hashes 全为 None：阶段 1 必然判定存在脏块。
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let shadow = fixture.shadow.clone();
+        let worker = std::thread::spawn(move || close_striped(&shadow));
+        // 阶段 1 仅对 8 KiB 做指纹，随后阻塞在阶段 2 的 `OWNED_SENDS` 上。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        {
+            let mut st = direct.lock();
+            st.record_full(&fixture.title); // 并发 close：hashes 与当前 snap 一致，version 漂移
+            assert_eq!(st.version, 1);
+        }
+        drop(sends);
+        assert!(worker.join().unwrap());
+        assert!(fixture.map.iter().all(|&b| b == 0), "漂移重算为空后必须走短路，不得写入 map");
+        let st = direct.lock();
+        assert_eq!(st.version, 1);
+        assert_eq!(st.hashes[0], Some(hash_stripe(&fixture.title[..STRIPE])));
+        assert_eq!(st.hashes[1], Some(hash_stripe(&fixture.title[STRIPE..])));
     }
 }

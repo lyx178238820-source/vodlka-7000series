@@ -1724,6 +1724,167 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     })
 }
 
+/// 翻译热循环中懒持有的 `(HostList, MutexGuard<State>)`。
+type HeldState<'a> = (&'a crate::host::HostList, std::sync::MutexGuard<'a, crate::draw::State>);
+
+/// 懒加载状态守卫：仅当 `list` 是带 host 列表的原生 back 指针时加锁。
+#[inline]
+fn acquire_state<'a>(held: &mut Option<HeldState<'a>>, list: This) {
+    if held.is_some() || list.is_null() {
+        return;
+    }
+    // SAFETY: `list` 是翻译线程持有的原生 back 列表指针，整段翻译期间保持存活。
+    let back: &'a List = unsafe { &*list.cast::<List>() };
+    if let Some(host) = back.host.as_ref() {
+        let state = back.state.lock().unwrap_or_else(|e| e.into_inner());
+        *held = Some((host, state));
+    }
+}
+
+/// 在已持有（或懒获取）的状态守卫上执行 `f`；无 host 列表时与原 `with_state` 一样跳过。
+#[inline]
+fn with_held_state<'a, R>(
+    held: &mut Option<HeldState<'a>>,
+    list: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
+    acquire_state(held, list);
+    let (host, state) = held.as_mut()?;
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let out = f(*host, &mut **state);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+    Some(out)
+}
+
+#[inline]
+fn word_u32(w: &[u64], i: usize) -> u32 {
+    w.get(i).copied().unwrap_or(0) as u32
+}
+#[inline]
+fn word_u64(w: &[u64], i: usize) -> u64 {
+    w.get(i).copied().unwrap_or(0)
+}
+#[inline]
+fn word_i32(w: &[u64], i: usize) -> i32 {
+    w.get(i).copied().unwrap_or(0) as i32
+}
+#[inline]
+fn word_f32(w: &[u64], i: usize) -> f32 {
+    f32::from_bits(w.get(i).copied().unwrap_or(0) as u32)
+}
+
+/// 从词流指针切出 `count` 个元素；空指针或 0 个返回空切片。
+fn items<'a, T>(ptr: *const T, count: usize) -> &'a [T] {
+    if ptr.is_null() || count == 0 {
+        &[]
+    } else {
+        // SAFETY: 标题传入 `count` 个元素，指针指向词流中连续的对应字节。
+        unsafe { std::slice::from_raw_parts(ptr, count) }
+    }
+}
+
+/// 高频 `Plain` 状态/绘制指令：直接复用 `held_state`，零重复加锁、零 ABI 跳板。
+/// 返回 `false` 表示该 op 不在白名单内。
+fn run_plain_fast<'a>(op: u64, list: This, w: &[u64], held: &mut Option<HeldState<'a>>) -> bool {
+    match op {
+        n if n == Plain::TOPOLOGY as u64 => {
+            let v = word_u32(w, 0);
+            with_held_state(held, list, |host, s| s.set_topology(host, v));
+        }
+        n if n == Plain::STENCIL_REF as u64 => {
+            let v = word_u32(w, 0);
+            with_held_state(held, list, |host, s| s.set_stencil_ref(host, v));
+        }
+        n if n == Plain::DEPTH_BOUNDS as u64 => {
+            let (min, max) = (word_f32(w, 0), word_f32(w, 1));
+            with_held_state(held, list, |host, s| s.set_depth_bounds(host, min, max));
+        }
+        n if n == Plain::QUAD_MASK as u64 => {
+            let mask = word_u64(w, 0);
+            with_held_state(held, list, |_, s| s.set_quad_mask(mask));
+        }
+        n if n == Plain::COMPUTE_CONSTANT as u64 => {
+            let (slot, value, offset) = (word_u32(w, 0), word_u32(w, 1), word_u32(w, 2));
+            with_held_state(held, list, |_, s| s.set_constants(true, slot, &[value], offset));
+        }
+        n if n == Plain::GRAPHICS_CONSTANT as u64 => {
+            let (slot, value, offset) = (word_u32(w, 0), word_u32(w, 1), word_u32(w, 2));
+            with_held_state(held, list, |_, s| s.set_constants(false, slot, &[value], offset));
+        }
+        n if n == Plain::COMPUTE_VIEW as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: root view");
+            let (slot, address) = (word_u32(w, 0), word_u64(w, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::writers::view(true, slot, address, false);
+            with_held_state(held, list, |_, s| s.set_view(true, slot, address, 0));
+        }
+        n if n == Plain::GRAPHICS_VIEW as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: root view");
+            let (slot, address) = (word_u32(w, 0), word_u64(w, 1));
+            #[cfg(feature = "diagnostics")]
+            crate::writers::view(false, slot, address, false);
+            with_held_state(held, list, |_, s| s.set_view(false, slot, address, 0));
+        }
+        n if n == Plain::DRAW as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: draw");
+            super::count_draw();
+            let (vertices, instances, first, first_instance) =
+                (word_u32(w, 0), word_u32(w, 1), word_u32(w, 2), word_u32(w, 3));
+            with_held_state(held, list, |host, s| {
+                s.draw(host, vertices, instances, first, first_instance)
+            });
+        }
+        n if n == Plain::DRAW_INDEXED as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: draw");
+            super::count_draw();
+            let (indices, instances, first, base, first_instance) = (
+                word_u32(w, 0),
+                word_u32(w, 1),
+                word_u32(w, 2),
+                word_i32(w, 3),
+                word_u32(w, 4),
+            );
+            with_held_state(held, list, |host, s| {
+                s.draw_indexed(host, indices, instances, first, base, first_instance)
+            });
+        }
+        n if n == Plain::DISPATCH as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: dispatch");
+            super::count_dispatch();
+            let (x, y, z) = (word_u32(w, 0), word_u32(w, 1), word_u32(w, 2));
+            with_held_state(held, list, |host, s| s.dispatch(host, x, y, z, false));
+        }
+        n if n == Plain::DISPATCH_MESH as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
+            super::count_draw();
+            let (x, y, z) = (word_u32(w, 0), word_u32(w, 1), word_u32(w, 2));
+            if y * z != 1 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)")
+                });
+            }
+            with_held_state(held, list, |host, s| s.dispatch_mesh(host, x));
+        }
+        n if n == Plain::DISPATCH_MESH_X as u64 => {
+            let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
+            super::count_draw();
+            let (x, _flags, indirect, _payload) =
+                (word_u32(w, 0), word_u64(w, 1), word_u64(w, 2), word_u64(w, 3));
+            if indirect != 0 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+                return true;
+            }
+            with_held_state(held, list, |host, s| s.dispatch_mesh(host, x));
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn translate_with(
     list: This,
     stream: &[u64],
@@ -1735,6 +1896,7 @@ fn translate_with(
     let mut skip = abandoned.load(Acquire);
     let mut saw_rt = false;
     let mut last_non_rt_op = 0u64;
+    let mut held_state: Option<(&crate::host::HostList, std::sync::MutexGuard<'_, crate::draw::State>)> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
@@ -1744,6 +1906,7 @@ fn translate_with(
             skip = abandoned.load(Acquire);
         }
         if op == UPLOAD {
+            held_state = None;
             // SAFETY: made by `allocate_upload`, named once.
             let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours, which this thread translates.
@@ -1758,6 +1921,7 @@ fn translate_with(
             continue;
         }
         if op == EXTERNAL {
+            held_state = None;
             if !w.is_empty() {
                 // SAFETY: made by `defer_external_with`, named once.
                 let External(call) = *unsafe { Box::from_raw(w[0] as *mut External) };
@@ -1771,6 +1935,7 @@ fn translate_with(
             continue;
         }
         if op == RT_RECORD {
+            held_state = None;
             if w.is_empty() {
                 continue;
             }
@@ -1827,12 +1992,118 @@ fn translate_with(
             last_non_rt_op = op;
         }
         if skip && op != CLOSE && op != RESET {
+            held_state = None;
             continue;
         }
-        if run_plain(op, list, w) {
-            continue;
+        // 高频 Plain 指令：白名单内直接复用持有的 state 守卫。
+        if op < Plain::END as u64 {
+            if run_plain_fast(op, list, w, &mut held_state) {
+                continue;
+            }
+            // 非白名单 Plain 指令（super::*）：先释放守卫再调用。
+            held_state = None;
+            if run_plain(op, list, w) {
+                continue;
+            }
         }
         let n = w.first().map_or(0, |&n| n as usize);
+        // 显式白名单指令：直接复用持有的 state 守卫（零重复加锁、零 ABI 跳板）。
+        match op {
+            VIEWPORTS => {
+                let ptr = at::<D3D12_VIEWPORT>(w, 1, n);
+                with_held_state(&mut held_state, list, |host, s| s.set_viewports(host, items(ptr, n)));
+                continue;
+            }
+            SCISSORS => {
+                let ptr = at::<RECT>(w, 1, n);
+                with_held_state(&mut held_state, list, |host, s| s.set_scissors(host, items(ptr, n)));
+                continue;
+            }
+            BLEND_FACTOR => {
+                let ptr = at::<[f32; 4]>(w, 1, n);
+                let factor = unsafe { ptr.as_ref() };
+                with_held_state(&mut held_state, list, |host, s| s.set_blend_factor(host, factor));
+                continue;
+            }
+            HEAPS => {
+                let ptr = at::<This>(w, 1, n);
+                let heaps = items::<This>(ptr, n);
+                with_held_state(&mut held_state, list, |_, s| s.set_heaps(heaps));
+                continue;
+            }
+            COMPUTE_CONSTANTS => {
+                let slot = w[0] as u32;
+                let count = w[1] as u32;
+                let offset = (w[0] >> 32) as u32;
+                let ptr = at::<u32>(w, 2, count as usize);
+                let _zone = larp_tracy::zone_fine!("list: constants");
+                with_held_state(&mut held_state, list, |_, s| {
+                    s.set_constants(true, slot, items(ptr, count as usize), offset)
+                });
+                continue;
+            }
+            GRAPHICS_CONSTANTS => {
+                let slot = w[0] as u32;
+                let count = w[1] as u32;
+                let offset = (w[0] >> 32) as u32;
+                let ptr = at::<u32>(w, 2, count as usize);
+                let _zone = larp_tracy::zone_fine!("list: constants");
+                with_held_state(&mut held_state, list, |_, s| {
+                    s.set_constants(false, slot, items(ptr, count as usize), offset)
+                });
+                continue;
+            }
+            TABLE => {
+                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                let (handle, layout) = (w[1], noted.then_some(w[2]));
+                with_held_state(&mut held_state, list, |_, s| s.set_table_noted(compute, slot, handle, layout));
+                continue;
+            }
+            ROOT_VIEW => {
+                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                let (address, size) = (w[1], w[2]);
+                with_held_state(&mut held_state, list, |_, s| s.set_view(compute, slot, address, size));
+                continue;
+            }
+            INDEX_BUFFER => {
+                let _zone = larp_tracy::zone_fine!("list: index buffer");
+                let view = at::<IndexView>(w, 1, n);
+                let view = unsafe { view.as_ref() };
+                with_held_state(&mut held_state, list, |_, s| s.set_index_buffer(view));
+                continue;
+            }
+            VERTEX_BUFFERS => {
+                let _zone = larp_tracy::zone_fine!("list: vertex buffers");
+                let views: *const VertexView = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
+                let start = w[0] as u32;
+                let count = (w[0] >> 32) as u32;
+                with_held_state(&mut held_state, list, |_, s| {
+                    if views.is_null() {
+                        s.clear_vertex_buffers(start, count);
+                    } else {
+                        s.set_vertex_buffers(start, items(views, count as usize));
+                    }
+                });
+                continue;
+            }
+            TARGETS => {
+                let _zone = larp_tracy::zone_fine!("list: targets");
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if w[1] >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if w[2] != 0 { place(n) } else { 0 };
+                with_held_state(&mut held_state, list, |host, s| s.set_targets(host, &handles[..n], depth));
+                continue;
+            }
+            _ => {}
+        }
+        // 所有非白名单指令（UPLOAD/EXTERNAL/RT_RECORD/RESET/CLOSE/BARRIER* 及
+        // 其他 super::* 命令）前必须先释放守卫，杜绝自死锁。
+        held_state = None;
         match op {
             RESET => {
                 // (Only whether there is an allocator is looked at.)
@@ -1845,42 +2116,6 @@ fn translate_with(
             }
             BARRIER | BARRIER_GROUPS => {
                 on_barrier(list, op, w);
-            }
-            VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
-            SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
-            BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
-            HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
-            COMPUTE_CONSTANTS => {
-                state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            GRAPHICS_CONSTANTS => {
-                state::graphics_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
-            }
-            TABLE => {
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
-                let (handle, layout) = (w[1], noted.then_some(w[2]));
-                with_state(list, |_, s| s.set_table_noted(compute, slot, handle, layout));
-            }
-            ROOT_VIEW => {
-                let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
-                let (address, size) = (w[1], w[2]);
-                with_state(list, |_, s| s.set_view(compute, slot, address, size));
-            }
-            INDEX_BUFFER => state::index_buffer(list, at(w, 1, n)),
-            VERTEX_BUFFERS => {
-                let views = if w[1] != 0 { at_or(w, 2) } else { std::ptr::null() };
-                state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
-            }
-            TARGETS => {
-                let mut handles = [0u64; 8];
-                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
-                for (k, h) in handles.iter_mut().enumerate().take(n) {
-                    if w[1] >> k & 1 != 0 {
-                        *h = place(k);
-                    }
-                }
-                let depth = if w[2] != 0 { place(n) } else { 0 };
-                state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
             }
             CLEAR_RTV => {
                 super::clear_rtv(list, w[1..].as_ptr() as u64, at_or(w, 1 + RECORD), n as u32, at(w, 1 + RECORD + 2, n));
@@ -2581,5 +2816,83 @@ mod defer_tests {
             ]
         );
         assert!(dropped.iter().all(|f| f.load(Acquire)));
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    fn test_list() -> Box<List> {
+        Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            fresh_state: std::sync::atomic::AtomicBool::new(false),
+            thin: thin::Front::default(),
+        })
+    }
+
+    fn push_op(stream: &mut Vec<u64>, op: u64, words: &[u64]) {
+        stream.push(op | ((words.len() as u64) << 16));
+        stream.extend_from_slice(words);
+    }
+
+    #[test]
+    fn translate_fast_path_reuses_state_guard_and_releases_before_slow_ops() {
+        let list = test_list();
+        let this: This = (&*list as *const List).cast();
+        let (d0, p0) = super::super::take_counts();
+        let mut stream = Vec::new();
+        push_op(&mut stream, Plain::TOPOLOGY as u64, &[4]);
+        push_op(&mut stream, Plain::DRAW as u64, &[3, 1, 0, 0]);
+        push_op(&mut stream, Plain::DISPATCH as u64, &[1, 1, 1]);
+        push_op(&mut stream, Plain::DRAW_INDEXED as u64, &[6, 1, 0, 0, 0]);
+        // 显式白名单指令（VIEWPORTS）之后紧接非白名单指令（BARRIER、SET_PIPELINE、EXTERNAL）。
+        push_op(&mut stream, VIEWPORTS, &[0]);
+        push_op(&mut stream, BARRIER, &[0]);
+        push_op(&mut stream, Plain::SET_PIPELINE as u64, &[0]);
+        let unlocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unlocked_ext = unlocked.clone();
+        let ext = Box::new(External(Box::new(move |list| {
+            // SAFETY: test list alive for the duration of translate.
+            let list = unsafe { &*list.cast::<List>() };
+            unlocked_ext.store(list.state.try_lock().is_ok(), Release);
+        })));
+        push_op(&mut stream, EXTERNAL, &[Box::into_raw(ext) as u64]);
+        let barrier_free = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier_free_c = barrier_free.clone();
+        let abandoned = AtomicBool::new(false);
+        let (calls, closed) = translate_with(
+            this,
+            &stream,
+            &abandoned,
+            |list, _op, _w| {
+                // SAFETY: test list alive for the duration of translate.
+                let list = unsafe { &*list.cast::<List>() };
+                barrier_free_c.store(list.state.try_lock().is_ok(), Release);
+            },
+            |_, _| {},
+        );
+        assert_eq!(calls, 8);
+        assert!(!closed);
+        assert!(barrier_free.load(Acquire), "state guard must be released before BARRIER");
+        assert!(unlocked.load(Acquire), "state guard must be released before EXTERNAL");
+        let (d1, p1) = super::super::take_counts();
+        assert!(d1 - d0 >= 2, "draw and draw_indexed counted");
+        assert!(p1 - p0 >= 1, "dispatch counted");
     }
 }

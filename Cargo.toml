@@ -71,8 +71,10 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
+# 整程序 Fat LTO 跨 crate 优化（`larp-hle` <-> `larp-gpu` 热路径）。
 lto = "fat"
+opt-level = 3
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
