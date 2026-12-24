@@ -695,6 +695,127 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// 跨队列与异步分页黑匣子快照数据（用于 >5s 停顿与 30s 超时定位无 TDR 队列死锁）。
+pub(super) struct DeadlockSnapshot {
+    pub(super) queue: usize,
+    pub(super) target: u64,
+    pub(super) done: u64,
+    pub(super) gfx_sent: u64,
+    pub(super) gfx_done: u64,
+    pub(super) cmp_sent: u64,
+    pub(super) cmp_done: u64,
+    pub(super) waited: Option<[u64; 2]>,
+    pub(super) copy_sent: u64,
+    pub(super) copy_done: u64,
+    pub(super) copy_waited: Option<[u64; 2]>,
+    pub(super) tiles_sent: u64,
+    pub(super) tiles_done: u64,
+    pub(super) tiles_for_copy: u64,
+    pub(super) tiles_waited: u64,
+    pub(super) residency_counts: [u64; 4],
+    pub(super) head_flight: Option<String>,
+}
+
+/// 将跨队列状态快照格式化为紧凑单行文本（纯函数，便于单元测试）。
+pub(super) fn format_deadlock_snapshot(s: &DeadlockSnapshot) -> String {
+    let waited = match s.waited {
+        Some([g, c]) => format!("[g={g},c={c}]"),
+        None => "[locked]".to_string(),
+    };
+    let copy_waited = match s.copy_waited {
+        Some([g, c]) => format!("[g={g},c={c}]"),
+        None => "[locked]".to_string(),
+    };
+    let head = s.head_flight.as_deref().unwrap_or("none");
+    format!(
+        "queues[q={} target={} done={}] gfx={}/{} cmp={}/{} order_wait={} copy={}/{} copy_wait={} tiles={}/{}(for_copy={},wait={}) residency_async={:?} head={}",
+        s.queue,
+        s.target,
+        s.done,
+        s.gfx_done,
+        s.gfx_sent,
+        s.cmp_done,
+        s.cmp_sent,
+        waited,
+        s.copy_done,
+        s.copy_sent,
+        copy_waited,
+        s.tiles_done,
+        s.tiles_sent,
+        s.tiles_for_copy,
+        s.tiles_waited,
+        s.residency_counts,
+        head,
+    )
+}
+
+/// 采集当前全部宿主队列 Fence 与队头 Flight 的非阻塞快照（绝不持有或死等提交锁）。
+pub(super) fn deadlock_snapshot(queue: usize, target: u64, done: u64) -> String {
+    let Some(h) = host() else {
+        return format!("queues[q={queue} target={target} done={done}] host=none");
+    };
+    // SAFETY: GetCompletedValue 均为无锁只读查询，live fence 归宿于全局 Host。
+    let (gfx_done, cmp_done, copy_done, tiles_done) = unsafe {
+        (
+            h.fences[crate::queues::GRAPHICS].GetCompletedValue(),
+            h.fences[crate::queues::COMPUTE].GetCompletedValue(),
+            h.copy_fence.GetCompletedValue(),
+            h.tiles_fence.GetCompletedValue(),
+        )
+    };
+    let waited = h.waited.try_lock().ok().map(|g| *g);
+    let copy_waited = h.copy_waited.try_lock().ok().map(|g| *g);
+    let head_flight = match LINE.try_lock() {
+        Ok(line) => line.line.iter().find_map(|item| match item {
+            Late::Run(f) => {
+                let kind = if f.lists.is_empty() { "own_present" } else { "title" };
+                let mut pipes = Vec::new();
+                for &idx in f.order.iter().take(4) {
+                    if let Some(list) = f.lists.get(idx).map(crate::list::Detached::host)
+                        && let Ok(p) = list.pipelines.try_lock()
+                    {
+                        for h in p.iter().take(6) {
+                            if pipes.len() < 6 {
+                                pipes.push(h.clone());
+                            }
+                        }
+                    }
+                }
+                Some(format!(
+                    "sub={} q={} fence={} kind={} lists={} pipes={:?}",
+                    f.number,
+                    crate::queues::name(f.queue),
+                    f.fence,
+                    kind,
+                    f.order.len(),
+                    pipes
+                ))
+            }
+            _ => None,
+        }),
+        Err(_) => Some("line_locked".to_string()),
+    };
+    format_deadlock_snapshot(&DeadlockSnapshot {
+        queue,
+        target,
+        done,
+        gfx_sent: h.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire),
+        gfx_done,
+        cmp_sent: h.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
+        cmp_done,
+        waited,
+        copy_sent: h.copy_sent.load(Ordering::Acquire),
+        copy_done,
+        copy_waited,
+        tiles_sent: h.tiles_sent.load(Ordering::Acquire),
+        tiles_done,
+        tiles_for_copy: h.tiles_for_copy.load(Ordering::Acquire),
+        tiles_waited: h.tiles_waited.load(Ordering::Acquire),
+        residency_counts: crate::residency::async_counts(),
+        head_flight,
+    })
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {

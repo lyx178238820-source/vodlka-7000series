@@ -107,7 +107,6 @@ pub(super) fn after_signal(
     }
 
     let mut next_check = Duration::from_secs(1);
-    #[cfg(feature = "diagnostics")]
     let mut reported = false;
     let status = follow(
         target,
@@ -143,15 +142,14 @@ pub(super) fn after_signal(
                         "device removed waiting for {what}, queue {queue}, target {target}"
                     ));
                 }
-                #[cfg(feature = "diagnostics")]
                 if !reported
                     && ((mode == Mode::Watchdog && elapsed >= Duration::from_secs(5))
                         || (mode == Mode::Off && elapsed >= Duration::from_secs(10)))
                 {
                     reported = true;
-                    if mode == Mode::Off {
-                        tracing::warn!(what, "card wait: not ended after 10 s");
-                    }
+                    let snapshot = super::deadlock_snapshot(queue, target, completed());
+                    tracing::warn!(what, elapsed_s = elapsed.as_secs(), %snapshot, "card wait: stalled");
+                    #[cfg(feature = "diagnostics")]
                     super::unfinished_flights();
                 }
             }
@@ -163,8 +161,9 @@ pub(super) fn after_signal(
             "device removed waiting for {what}, queue {queue}, target {target}"
         )),
         Err(Stop::TimedOut(done)) => {
+            let snapshot = super::deadlock_snapshot(queue, target, done);
             let context = format!(
-                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, queue {queue}, target {target}, completed {done}, registration {:?}, submissions started {}, finished {}",
+                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, queue {queue}, target {target}, completed {done}, registration {:?}, submissions started {}, finished {}; {snapshot}",
                 start.elapsed().as_secs(),
                 registration.err().map(|e| e.code()),
                 super::started(),
@@ -361,5 +360,38 @@ mod tests {
             );
             assert_eq!(result, Ok(()));
         }
+    }
+
+    #[test]
+    fn deadlock_snapshot_formats_all_queues_and_locked_fallback() {
+        let s = super::super::DeadlockSnapshot {
+            queue: 0,
+            target: 308275,
+            done: 308274,
+            gfx_sent: 308287,
+            gfx_done: 308274,
+            cmp_sent: 500,
+            cmp_done: 500,
+            waited: Some([500, 308270]),
+            copy_sent: 9012,
+            copy_done: 9011,
+            copy_waited: None,
+            tiles_sent: 420,
+            tiles_done: 419,
+            tiles_for_copy: 420,
+            tiles_waited: 420,
+            residency_counts: [100, 0, 2, 95],
+            head_flight: Some("sub=295080 q=graphics fence=308275 kind=title lists=3 pipes=[]".into()),
+        };
+        let text = super::super::format_deadlock_snapshot(&s);
+        assert!(text.contains("queues[q=0 target=308275 done=308274]"));
+        assert!(text.contains("gfx=308274/308287"));
+        assert!(text.contains("cmp=500/500"));
+        assert!(text.contains("order_wait=[g=500,c=308270]"));
+        assert!(text.contains("copy=9011/9012"));
+        assert!(text.contains("copy_wait=[locked]"));
+        assert!(text.contains("tiles=419/420(for_copy=420,wait=420)"));
+        assert!(text.contains("residency_async=[100, 0, 2, 95]"));
+        assert!(text.contains("head=sub=295080 q=graphics fence=308275 kind=title"));
     }
 }
