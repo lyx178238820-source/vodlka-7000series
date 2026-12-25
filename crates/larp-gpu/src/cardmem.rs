@@ -495,6 +495,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [card_free, tiles_free, rt_free] = crate::heaps::free_by_card_kind().map(mb);
     // What only grows, said with the rest so a long run's lines show a
     // leak's size: the textures made for placed views (still mapped, and
     // unmapped ones a holder of their host copy keeps), the idle host
@@ -503,6 +504,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        card_free_mb = card_free,
+        tiles_free_mb = tiles_free,
+        rt_free_mb = rt_free,
         placed_textures = placed,
         placed_hosted,
         placed_hosted_mb = mb(placed_bytes),

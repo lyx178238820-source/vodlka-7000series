@@ -681,6 +681,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::pieces::trim_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::rt::trim_stale_live_slab();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -2233,12 +2234,21 @@ fn create() -> windows::core::Result<Host> {
                 .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| larp_shader::emit::rdna2_device(d.DeviceId));
         larp_shader::emit::set_host_rdna2(rdna2);
+        // An RX 7000 card (RDNA 3) by its device id (Navi 31/32/33): tracked in
+        // `larp-gpu` only so shader-cache keys stay untouched (`xSavunBeyHD/redline` 1a3624bf).
+        let rdna3 = amd
+            && adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| rdna3_device(d.DeviceId));
+        set_host_rdna3(rdna3);
         if amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             crate::pipeline::set_glass_safe_device(d.DeviceId);
         }
         if amd {
             tracing::info!(
                 rdna2,
+                rdna3,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 uniform_first_lane = larp_shader::emit::uniform_first_lane_enabled(),
@@ -8407,20 +8417,27 @@ impl Host {
             .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
             .collect();
         if !textures.is_empty() {
-            // These textures may be named by views in heaps, which are
-            // not tracked per flight.
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            // Only wait behind in-flight async compute when at least one
+            // already-published (drained or exposed) texture is in the drain;
+            // brand-new unexposed textures only mark `sends_made` so future
+            // compute waits for them.
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
-                fail(format_args!("no host list for the texture events' uploads"));
-            };
-            let ahead = coalesce.is_none();
-            crate::cardzones::layer(&list, ahead, "layer: texture uploads");
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
+            let has_published = !to_copy.is_empty() || textures.iter().any(|(h, _)| h.exposed());
+            if has_published {
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            } else {
+                self.sends_made.store(true, Ordering::Relaxed);
+            }
+            let Some((lease, list)) = self.small_list() else {
+                fail(format_args!("no host list for the texture events' uploads"));
+            };
+            let ahead = coalesce.is_none();
+            crate::cardzones::layer(&list, ahead, "layer: texture uploads");
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
             // SAFETY: the list's last submission finished; live textures and
@@ -8532,17 +8549,12 @@ impl Host {
             Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
-                seen[i].state = state;
+            if let Some(target) = mips_transition_target(seen[i].state, seen[i].hosted.rest(), state) {
+                barriers.push(transition(&seen[i].texture, seen[i].state, target));
+                seen[i].state = target;
             }
         }
         let ahead = coalesce.is_none();
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list for the mip handles' copies"));
-        };
-        crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
@@ -8583,6 +8595,21 @@ impl Host {
                 }
             }
         }
+        // Only stall graphics behind in-flight compute when an already-published
+        // (drained or exposed) texture is mutated, transitioned out of its
+        // resting read state, or shown from an unready pre-exposed handle.
+        let mutates_published = mips_needs_compute_wait(&resolved, seen.len(), |i| {
+            (seen[i].hosted.ready(), seen[i].hosted.exposed(), seen[i].state)
+        });
+        if mutates_published {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the mip handles' copies"));
+        };
+        crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
         // Consume complete, closed lists only if all of their uploads remain
         // independent after resolution. The normal list still owns transitions.
         let prefixes = ticket.adopt(
@@ -8598,6 +8625,7 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
+                let mut gpu_arenas: Vec<(usize, usize)> = Vec::new();
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
                 let mut wave_touched: Vec<usize> = Vec::new();
                 let mut wave_ops: Vec<ResolvedOp> = Vec::new();
@@ -8605,7 +8633,8 @@ impl Host {
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
                                   wave_ops: &mut Vec<ResolvedOp>,
-                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                                  barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+                                  gpu_arenas: &mut Vec<(usize, usize)>| {
                     if wave_ops.is_empty() {
                         return;
                     }
@@ -8619,23 +8648,31 @@ impl Host {
                         barriers.clear();
                     }
                     let wave_batch = detile_wave_batch_enabled();
-                    let mut gpu_outputs: Vec<&ID3D12Resource> = Vec::new();
+                    gpu_arenas.clear();
                     let gpu_bound = if wave_batch {
                         for rop in &*wave_ops {
                             if let ResolvedOp::GpuUpload { op_idx, .. } = *rop
                                 && let Op::GpuUpload { prepared, .. } = &ops[op_idx]
-                                && gpu_outputs.iter().all(|r| r.as_raw() != prepared.output.as_raw())
                             {
-                                gpu_outputs.push(&prepared.output);
+                                let raw = prepared.output.as_raw() as usize;
+                                if !gpu_arenas.iter().any(|&(r, _)| r == raw) {
+                                    gpu_arenas.push((raw, op_idx));
+                                }
                             }
                         }
-                        let bound = !gpu_outputs.is_empty() && crate::detile_gpu::bind_pass(&list);
+                        let bound = !gpu_arenas.is_empty() && crate::detile_gpu::bind_pass(&list);
                         if bound {
-                            let to_uav: Vec<D3D12_RESOURCE_BARRIER> = gpu_outputs
-                                .iter()
-                                .map(|r| transition(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                                .collect();
-                            list.ResourceBarrier(&to_uav);
+                            barriers.clear();
+                            for &(_, op_idx) in gpu_arenas.iter() {
+                                if let Op::GpuUpload { prepared, .. } = &ops[op_idx] {
+                                    barriers.push(transition(
+                                        &prepared.output,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    ));
+                                }
+                            }
+                            list.ResourceBarrier(barriers);
                             for rop in &*wave_ops {
                                 if let ResolvedOp::GpuUpload { op_idx, .. } = *rop
                                     && let Op::GpuUpload { prepared, .. } = &ops[op_idx]
@@ -8645,11 +8682,18 @@ impl Host {
                                     crate::detile_gpu::dispatch_only(&list, prepared);
                                 }
                             }
-                            let to_src: Vec<D3D12_RESOURCE_BARRIER> = gpu_outputs
-                                .iter()
-                                .map(|r| transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE))
-                                .collect();
-                            list.ResourceBarrier(&to_src);
+                            barriers.clear();
+                            for &(_, op_idx) in gpu_arenas.iter() {
+                                if let Op::GpuUpload { prepared, .. } = &ops[op_idx] {
+                                    barriers.push(transition(
+                                        &prepared.output,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    ));
+                                }
+                            }
+                            list.ResourceBarrier(barriers);
+                            barriers.clear();
                         }
                         bound
                     } else {
@@ -8716,18 +8760,26 @@ impl Host {
                     if gpu_bound {
                         // The arena can hold another mip in a later wave or
                         // submission; each segment starts in common.
-                        let to_common: Vec<D3D12_RESOURCE_BARRIER> = gpu_outputs
-                            .iter()
-                            .map(|r| transition(r, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON))
-                            .collect();
-                        list.ResourceBarrier(&to_common);
+                        barriers.clear();
+                        for &(_, op_idx) in gpu_arenas.iter() {
+                            if let Op::GpuUpload { prepared, .. } = &ops[op_idx] {
+                                barriers.push(transition(
+                                    &prepared.output,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                ));
+                            }
+                        }
+                        list.ResourceBarrier(barriers);
+                        barriers.clear();
+                        gpu_arenas.clear();
                     }
                 };
                 for rop in resolved {
                     match rop {
                         ResolvedOp::Upload { op_idx, into, mask } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers, &mut gpu_arenas);
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -8737,7 +8789,7 @@ impl Host {
                         }
                         ResolvedOp::GpuUpload { op_idx, into, subresource } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers, &mut gpu_arenas);
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -8750,7 +8802,7 @@ impl Host {
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers, &mut gpu_arenas);
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -8766,7 +8818,7 @@ impl Host {
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers, &mut gpu_arenas);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -14614,6 +14666,30 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+static HOST_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 3 card
+/// (RX 7000 discrete): Navi 31 (`0x7440`..=`0x745F`), Navi 32 (`0x7460`..=`0x747F`),
+/// and Navi 33 (`0x7480`..=`0x749F`, plus RX 7600M XT `0x73F0`).
+/// Ported from `xSavunBeyHD/redline` `1a3624bf` (GPL-3.0-or-later).
+pub(crate) fn rdna3_device(device: u32) -> bool {
+    device == 0x73F0 || matches!(device, 0x7440..=0x749F)
+}
+
+pub(crate) fn set_host_rdna3(on: bool) {
+    HOST_RDNA3.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn host_is_rdna3() -> bool {
+    HOST_RDNA3.load(Ordering::Relaxed)
+}
+
+/// Whether the host GPU is RDNA 2 (RX 6000) or RDNA 3 (RX 7000) for VRAM/pool
+/// heuristics that do not affect `larp-shader` cache keys.
+pub(crate) fn host_is_rdna2_or_3() -> bool {
+    larp_shader::emit::host_is_rdna2() || host_is_rdna3()
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
@@ -18312,6 +18388,140 @@ mod mips_retire_batch_tests {
         for raw in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
             assert!(!super::parse_detile_wave_batch(raw));
             assert!(!super::parse_remake_parallel(raw));
+        }
+    }
+}
+
+fn mips_transition_target(
+    current: D3D12_RESOURCE_STATES,
+    rest: D3D12_RESOURCE_STATES,
+    want: D3D12_RESOURCE_STATES,
+) -> Option<D3D12_RESOURCE_STATES> {
+    if want == D3D12_RESOURCE_STATE_COPY_SOURCE
+        && (current.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0
+    {
+        return None;
+    }
+    let target = if want == D3D12_RESOURCE_STATE_COPY_SOURCE
+        && (rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0
+    {
+        rest
+    } else {
+        want
+    };
+    (current != target).then_some(target)
+}
+
+fn mips_needs_compute_wait(
+    ops: &[mip_early::ResolvedOp],
+    count: usize,
+    state_of: impl Fn(usize) -> (bool, bool, D3D12_RESOURCE_STATES),
+) -> bool {
+    let published = |i: usize| {
+        let (ready, exposed, _) = state_of(i);
+        ready || exposed
+    };
+    ops.iter().any(|rop| match *rop {
+        mip_early::ResolvedOp::Upload { into, .. }
+        | mip_early::ResolvedOp::GpuUpload { into, .. } => published(into),
+        mip_early::ResolvedOp::Copy { from, into, .. } => {
+            let (ready, exposed, state) = state_of(from);
+            published(into)
+                || ((ready || exposed) && (state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0)
+        }
+    }) || (0..count).any(|i| {
+        let (ready, exposed, _) = state_of(i);
+        !ready && exposed
+    })
+}
+
+#[cfg(test)]
+mod mips_sync_tests {
+    use super::{
+        mip_early::ResolvedOp, mips_needs_compute_wait, mips_transition_target,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+    );
+    const REST_COMBINED: D3D12_RESOURCE_STATES =
+        D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+
+    #[test]
+    fn transition_target_skips_redundant_copy_source_and_upgrades_rest() {
+        assert_eq!(
+            mips_transition_target(REST_COMBINED, REST_COMBINED, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            None
+        );
+        assert_eq!(
+            mips_transition_target(
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                REST_COMBINED,
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            ),
+            Some(REST_COMBINED)
+        );
+        assert_eq!(
+            mips_transition_target(
+                SHADER_READ,
+                SHADER_READ,
+                D3D12_RESOURCE_STATE_COPY_DEST
+            ),
+            Some(D3D12_RESOURCE_STATE_COPY_DEST)
+        );
+        assert_eq!(
+            mips_transition_target(
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                REST_COMBINED,
+                D3D12_RESOURCE_STATE_COPY_DEST
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_wait_checks_ready_exposed_and_shows_only_handles() {
+        let upload = [ResolvedOp::Upload { op_idx: 0, into: 0, mask: Some(0) }];
+        assert!(!mips_needs_compute_wait(&upload, 1, |_| (
+            false,
+            false,
+            D3D12_RESOURCE_STATE_COPY_DEST
+        )));
+        assert!(mips_needs_compute_wait(&upload, 1, |_| (
+            true,
+            false,
+            REST_COMBINED
+        )));
+        assert!(mips_needs_compute_wait(&upload, 1, |_| (
+            false,
+            true,
+            D3D12_RESOURCE_STATE_COPY_DEST
+        )));
+        let copy = [ResolvedOp::Copy { op_idx: 0, from: 0, into: 1, dst_mask: Some(0) }];
+        assert!(!mips_needs_compute_wait(&copy, 2, |i| match i {
+            0 => (true, true, REST_COMBINED),
+            _ => (false, false, D3D12_RESOURCE_STATE_COPY_DEST),
+        }));
+        assert!(mips_needs_compute_wait(&copy, 2, |i| match i {
+            0 => (true, true, SHADER_READ),
+            _ => (false, false, D3D12_RESOURCE_STATE_COPY_DEST),
+        }));
+        assert!(mips_needs_compute_wait(&[], 1, |_| (
+            false,
+            true,
+            D3D12_RESOURCE_STATE_COPY_DEST
+        )));
+    }
+
+    #[test]
+    fn rdna3_cards_are_told_by_device_id() {
+        for rdna3 in [0x73F0, 0x744C, 0x7448, 0x747E, 0x7470, 0x7480, 0x7483, 0x7440, 0x749F] {
+            assert!(super::rdna3_device(rdna3), "{rdna3:#06x}");
+        }
+        for other in [0x73BF, 0x73EF, 0x73F1, 0x73FF, 0x743F, 0x74A0, 0x7550, 0x7590, 0x164E] {
+            assert!(!super::rdna3_device(other), "{other:#06x}");
         }
     }
 }

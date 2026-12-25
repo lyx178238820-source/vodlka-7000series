@@ -23,12 +23,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -474,6 +473,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    queued_reads: usize,
 }
 
 // SAFETY: as for `Lane`.
@@ -528,6 +528,12 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     cpu_cap.min(memory_cap(ram_gib))
 }
 
+fn effective_workers(base: usize, ecores: usize) -> usize {
+    // Only clamp to E-core count when there are >= 6 E-cores; 4-E-core hybrid
+    // chips share those cores with PSO compilers and stall texture streaming.
+    if ecores >= 6 { base.min(ecores) } else { base }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -563,7 +569,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map_or_else(
                 || {
                     let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                    if ecores >= 4 { base.min(ecores) } else { base }
+                    effective_workers(base, ecores)
                 },
                 |n| n.clamp(1, 64),
             );
@@ -620,15 +626,35 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
         );
     }
+    let mut on_ecores = true;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            let queue_empty = lanes.lanes.values().all(|l| l.reads.is_empty());
+            if !on_ecores && queue_empty {
+                drop(lanes);
+                crate::modules::placement::bind_background_ecores(true);
+                on_ecores = true;
+                lanes = scheduler.lock();
+                continue;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let queued_reads = job.queued_reads;
         drop(lanes);
+        if on_ecores && queued_reads >= 24 {
+            crate::modules::placement::bind_background_ecores(false);
+            on_ecores = false;
+        } else if !on_ecores && queued_reads <= 4 {
+            crate::modules::placement::bind_background_ecores(true);
+            on_ecores = true;
+        }
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // Release the title-address in-flight guard after `execute` finishes
+        // writing and before `Lanes::finish` publishes status completion.
+        job.request.release_in_flight();
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -746,6 +772,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
+        let queued_reads = self.lanes.values().map(|l| l.reads.len()).sum();
         Some(Job {
             lane: id,
             seq,
@@ -753,6 +780,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            queued_reads,
         })
     }
 
@@ -954,19 +982,70 @@ impl Request {
     }
 }
 
+/// Active `Destination::Title` reads tracked outside `scheduler.lock()` so
+/// `pager::give` / `settle` never contend with DirectStorage worker scheduling
+/// or scan `Destination::Buffer` mip-handle reads.
+static TITLE_IN_FLIGHT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static TITLE_IN_FLIGHT_NEXT: AtomicU64 = AtomicU64::new(1);
+static TITLE_IN_FLIGHT: std::sync::RwLock<Vec<(u64, usize, usize)>> =
+    std::sync::RwLock::new(Vec::new());
+
+struct InFlightGuard(u64);
+
+impl InFlightGuard {
+    fn register(at: usize, len: usize) -> Self {
+        let token = TITLE_IN_FLIGHT_NEXT.fetch_add(1, Ordering::Relaxed);
+        let end = at.saturating_add(len.max(1));
+        TITLE_IN_FLIGHT
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((token, at, end));
+        TITLE_IN_FLIGHT_COUNT.fetch_add(1, Ordering::Release);
+        Self(token)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut active = TITLE_IN_FLIGHT.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = active.iter().position(|&(token, _, _)| token == self.0) {
+            active.swap_remove(pos);
+            TITLE_IN_FLIGHT_COUNT.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 /// A queued read request, holding a reference on its file source (if any) so
 /// releasing an `IDStorageFile` after enqueueing cannot free it while the
-/// request is still queued or running (larp #5461).
+/// request is still queued or running (larp #5461), plus an RAII title-range
+/// guard for `Destination::Title` reads.
 struct QueuedRequest {
     request: Request,
+    in_flight: Option<InFlightGuard>,
 }
 
 impl QueuedRequest {
+    #[cfg(test)]
     fn new(request: Request) -> Self {
+        Self::new_for(request, true)
+    }
+
+    fn new_for(request: Request, tracks_title_addr: bool) -> Self {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        let in_flight = if tracks_title_addr {
+            request
+                .address_destination()
+                .map(|(at, len)| InFlightGuard::register(at, len))
+        } else {
+            None
+        };
+        Self { request, in_flight }
+    }
+
+    fn release_in_flight(&mut self) {
+        self.in_flight.take();
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -981,6 +1060,7 @@ impl QueuedRequest {
 
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
+        self.release_in_flight();
         self.release_file();
     }
 }
@@ -998,17 +1078,12 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    let Some(scheduler) = scheduler() else {
+    if TITLE_IN_FLIGHT_COUNT.load(Ordering::Acquire) == 0 {
         return false;
-    };
+    }
     let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
-    let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    let active = TITLE_IN_FLIGHT.read().unwrap_or_else(|e| e.into_inner());
+    active.iter().any(|&(_, a, a_end)| a < end && at < a_end)
 }
 
 // Request options.
@@ -1066,7 +1141,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(QueuedRequest::new(request), into));
+    let tracks_title = matches!(into, Some(Destination::Title));
+    queue(this, Command::Read(QueuedRequest::new_for(request, tracks_title), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1236,9 +1312,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
+                let mut data = take_scratch(&SOURCE_SCRATCH, size);
+                read_into(request, data.as_mut_slice())?;
+                out.copy_from_slice(data.as_slice());
                 Ok(size)
             })
         })
@@ -1247,15 +1323,32 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
+    // there, through the same destination path as a decode. For
+    // `Destination::Buffer`, read the payload straight into the destination
+    // slice to avoid extra allocations, zero-fills, and copies.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    if let (Some(wanted), Some(Destination::Buffer(_))) = (&wanted, into)
+        && !store::check()
+    {
+        // SAFETY: the buffer holds `request.destination_size` writable bytes and
+        // the request's hold keeps them alive until completion.
+        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), size) };
+        if let Some(n) = stats::timed(Phase::Store, || wanted.read_into(out)) {
+            zero_rest(out, n);
+            return Ok(Served::Stored);
+        }
+    }
+    let stored = if matches!(into, Some(Destination::Buffer(_))) && !store::check() {
+        None
+    } else {
+        wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()))
+    };
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
             let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+                .and_then(|source| unpack(request, bc, tables, source.as_slice(), &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -1272,7 +1365,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = unpack(request, bc, tables, source.as_slice(), out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1304,15 +1397,96 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+
+thread_local! {
+    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl ScratchBuf {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+            let _ = self.cell.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && buf.capacity() > slot.capacity()
+                {
+                    *slot = buf;
+                }
+            });
+        }
+    }
+}
+
+fn take_scratch(
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    len: usize,
+) -> ScratchBuf {
+    let mut buf = if len > SCRATCH_RETAIN_CAP {
+        Vec::new()
+    } else {
+        cell.try_with(|c| {
+            c.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    };
+    if buf.len() < len {
+        if len <= SCRATCH_RETAIN_CAP && buf.capacity() < len {
+            let target = buf.capacity().saturating_mul(2).max(len).min(SCRATCH_RETAIN_CAP);
+            buf.reserve_exact(target - buf.len());
+        }
+        buf.resize(len, 0);
+    }
+    ScratchBuf { buf, len, cell }
+}
+
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl SourceBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            SourceBytes::Borrowed(bytes) => bytes,
+            SourceBytes::Scratch(buf) => buf.as_slice(),
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let mut packed = take_scratch(&INTERMEDIATE_SCRATCH, request.intermediate_size as usize);
+        let n = inflate(source.as_slice(), packed.as_mut_slice())
+            .map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1449,18 +1623,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into reusable thread-local scratch.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = take_scratch(&SOURCE_SCRATCH, size);
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1854,5 +2028,81 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn effective_workers_does_not_clamp_4_ecore_hybrid_chips() {
+        assert_eq!(effective_workers(8, 0), 8);
+        assert_eq!(effective_workers(8, 4), 8);
+        assert_eq!(effective_workers(8, 6), 6);
+        assert_eq!(effective_workers(8, 8), 8);
+        assert_eq!(effective_workers(4, 8), 4);
+    }
+
+    #[test]
+    fn destination_in_flight_tracks_only_title_destinations_and_cleans_up_on_drop() {
+        const BASE: usize = 0x5A00_0000_0000;
+        let mut title_req = test_req(4096, ZLIB);
+        title_req.destination = BASE as *mut c_void;
+        let mut buf_req = test_req(4096, ZLIB);
+        buf_req.destination = (BASE + 0x10_000) as *mut c_void;
+
+        let title_guard = QueuedRequest::new_for(title_req, true);
+        let buf_guard = QueuedRequest::new_for(buf_req, false);
+        assert!(destination_in_flight(BASE + 1024, 512));
+        assert!(!destination_in_flight(BASE + 4096, 512));
+        assert!(!destination_in_flight(BASE + 0x10_000, 4096));
+        drop(title_guard);
+        assert!(!destination_in_flight(BASE, 4096));
+        drop(buf_guard);
+    }
+
+    #[test]
+    fn scratch_buf_reuses_normal_and_drops_oversized() {
+        thread_local! {
+            static TEST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let first_ptr = {
+            let mut b = take_scratch(&TEST_SCRATCH, 4096);
+            b.as_mut_slice().fill(0x55);
+            b.buf.as_ptr() as usize
+        };
+        let second_ptr = {
+            let mut b = take_scratch(&TEST_SCRATCH, 2048);
+            assert_eq!(b.as_slice().len(), 2048);
+            b.truncate(512);
+            assert_eq!(b.as_slice().len(), 512);
+            b.buf.as_ptr() as usize
+        };
+        assert_eq!(first_ptr, second_ptr);
+        {
+            let big = take_scratch(&TEST_SCRATCH, SCRATCH_RETAIN_CAP + 4096);
+            assert!(big.buf.capacity() > SCRATCH_RETAIN_CAP);
+        }
+        let after_ptr = TEST_SCRATCH.with(|c| c.borrow().as_ptr() as usize);
+        let after_cap = TEST_SCRATCH.with(|c| c.borrow().capacity());
+        assert_eq!(after_ptr, first_ptr);
+        assert!(after_cap <= SCRATCH_RETAIN_CAP);
+    }
+
+    #[test]
+    fn scratch_buf_growth_from_5mib_to_6mib_stays_retained() {
+        thread_local! {
+            static GROW_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        const FIVE_MIB: usize = 5 << 20;
+        const SIX_MIB: usize = 6 << 20;
+        {
+            let b = take_scratch(&GROW_SCRATCH, FIVE_MIB);
+            assert_eq!(b.as_slice().len(), FIVE_MIB);
+        }
+        {
+            let b = take_scratch(&GROW_SCRATCH, SIX_MIB);
+            assert_eq!(b.as_slice().len(), SIX_MIB);
+            assert!(b.buf.capacity() <= SCRATCH_RETAIN_CAP);
+        }
+        let retained_cap = GROW_SCRATCH.with(|c| c.borrow().capacity());
+        assert!(retained_cap >= SIX_MIB, "expected >= 6 MiB retained, got {retained_cap}");
+        assert!(retained_cap <= SCRATCH_RETAIN_CAP, "expected <= 8 MiB retained, got {retained_cap}");
     }
 }

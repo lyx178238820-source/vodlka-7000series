@@ -82,19 +82,20 @@
 //! ([`lock_written`]). The texture stays the host's otherwise.
 //!
 //! The registry's host textures are made in the copy state and leave each
-//! drain in their resting state ([`Hosted::rest`]: shader read; for a
-//! loaded handle's, shader read and copy source). No barrier of the title's
-//! is passed to them and no list moves them, but for a loaded handle's
-//! texture under a resource object of the title's (`crate::resource`
-//! `at_handle`): a list moves that one for a use its resting state does
-//! not hold, and back before it closes (`HostList::own_use`).
+//! drain in their resting state ([`Hosted::rest`]: shader read; for a mip
+//! handle's texture, including loaded handles, shader read and copy source).
+//! No barrier of the title's is passed to them and no list moves them, but
+//! for a loaded handle's texture under a resource object of the title's
+//! (`crate::resource` `at_handle`): a list moves that one for a use its
+//! resting state does not hold, and back before it closes
+//! (`HostList::own_use`).
 //!
 //! The queue's lock protects the queue: upload memory is made with no lock
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -460,6 +461,9 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// A GPU view or title resource object has been handed out for this
+    /// texture, even before its first drain finishes.
+    exposed: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -484,7 +488,7 @@ pub(crate) struct Hosted {
     early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// for mip-handle textures ([`Hosted::for_handle`], [`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
     /// The heap of the layer's pools its texture was placed in
     /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
@@ -699,6 +703,7 @@ impl Hosted {
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            exposed: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -712,19 +717,31 @@ impl Hosted {
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. Rests in `SHADER_READ | COPY_SOURCE` so mip-growth
+    /// `Op::Copy` sources never need transition barriers.
+    /// `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
-    }
-
-    /// For a loaded handle's texture of `shape` (`crate::mips`): as
-    /// [`Hosted::for_handle`], resting in the shader-read and copy-source
-    /// states together, which a view and a copy out of it both read with
-    /// no move (`crate::mips::level_image`).
-    pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         Some(Arc::new(hosted))
+    }
+
+    /// For a loaded handle's texture of `shape` (`crate::mips`): delegates to
+    /// [`Hosted::for_handle`], since all mip-handle textures rest in
+    /// `SHADER_READ | COPY_SOURCE`.
+    pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
+        Hosted::for_handle(shape)
+    }
+
+    /// Marks that a GPU view or title resource object now names this texture.
+    pub(crate) fn mark_exposed(&self) {
+        self.exposed.store(true, Release);
+    }
+
+    /// Whether a GPU view or title resource object has been exposed for this
+    /// texture.
+    pub(crate) fn exposed(&self) -> bool {
+        self.exposed.load(Acquire)
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -761,6 +778,7 @@ impl Hosted {
             made,
             kind: self.kind,
             ready: AtomicBool::new(false),
+            exposed: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -5990,6 +6008,7 @@ mod shown_registry_tests {
             made: OnceLock::new(),
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
+            exposed: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),

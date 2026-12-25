@@ -3115,6 +3115,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
             add(OBJECTS_MADE, 1);
+            hosted.mark_exposed();
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {

@@ -1077,6 +1077,10 @@ struct Structure {
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
+    /// An asynchronous prebuilt BLAS compaction copy (`compact_prebuilt`) is
+    /// currently reading this structure's slab lease; forbids in-place reuse
+    /// until the copy completes or is cancelled.
+    compacting: bool,
     /// Where the card writes the compacted size of the full build it stands on (a [`PostBuild`]
     /// and its qword), kept through its updates: the size the title is given (only a full build
     /// asks) and sizes a compaction copy's destination from.
@@ -1494,6 +1498,66 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
 
 /// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
 const LIVE_SLAB_MIN: u64 = 2 << 20;
+/// Idle threshold before `trim_stale_live_slab` retires an unused `LIVE_SLAB` (`LARP_RT_TRIM_LIVE`).
+const LIVE_SLAB_IDLE_MS: u64 = 1_000;
+
+/// Whether `LARP_RT_TRIM_LIVE` is enabled (default on; `0`/`off`/`false`/`no` disables).
+/// Ported from `xSavunBeyHD/redline` `b9fef78c` (originally `ka1qux/clancy-larp` `CLANCY_RT_TRIM_LIVE`, GPL-3.0-or-later).
+fn rt_trim_live_enabled_from(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn rt_trim_live_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_trim_live_enabled_from(std::env::var("LARP_RT_TRIM_LIVE").ok().as_deref()))
+}
+
+fn should_trim_live_slab(enabled: bool, last_used_ms: u64, now_ms: u64) -> bool {
+    enabled && last_used_ms != 0 && now_ms.saturating_sub(last_used_ms) >= LIVE_SLAB_IDLE_MS
+}
+
+static LIVE_SLAB_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static LIVE_SLABS_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+fn trim_stale_pair<L, S>(
+    live: &std::sync::RwLock<Option<L>>,
+    slab: &Mutex<Option<S>>,
+    last_ms: &AtomicU64,
+    enabled: bool,
+    now: u64,
+) -> bool {
+    let last = last_ms.load(Ordering::Acquire);
+    if !should_trim_live_slab(enabled, last, now) {
+        return false;
+    }
+    // Lock order matches `live()` (`LIVE` -> `LIVE_SLAB`).
+    let (old_live, old_slab) = {
+        let mut kept = live.write().unwrap_or_else(|e| e.into_inner());
+        let mut cur = slab.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_trim_live_slab(true, last_ms.load(Ordering::Acquire), now) {
+            (None, None)
+        } else {
+            let taken_live = kept.take();
+            let taken_slab = cur.take();
+            if taken_live.is_some() || taken_slab.is_some() {
+                last_ms.store(0, Ordering::Release);
+            }
+            (taken_live, taken_slab)
+        }
+    };
+    let trimmed = old_live.is_some() || old_slab.is_some();
+    drop(old_live);
+    drop(old_slab);
+    trimmed
+}
+
+/// Retires the cached `LIVE` snapshot and `LIVE_SLAB` if unused for at least [`LIVE_SLAB_IDLE_MS`].
+pub(crate) fn trim_stale_live_slab() {
+    if trim_stale_pair(&LIVE, &LIVE_SLAB, &LIVE_SLAB_LAST_MS, rt_trim_live_enabled(), crate::host::now_ms()) {
+        let n = LIVE_SLABS_TRIMMED.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!(trimmed = n, "host ray tracing: retired stale live BLAS slab (LARP_RT_TRIM_LIVE)");
+    }
+}
 
 /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444).
 /// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
@@ -1618,10 +1682,14 @@ static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::ne
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let current = BOTTOMS.load(Ordering::Acquire);
-    if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && *made_at == current
     {
-        return live.clone();
+        let kept = LIVE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((made_at, live)) = kept.as_ref()
+            && *made_at == current
+        {
+            LIVE_SLAB_LAST_MS.store(crate::host::now_ms(), Ordering::Release);
+            return live.clone();
+        }
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, table, offsets, buffers, ranges, leases, spans) = {
@@ -1630,6 +1698,7 @@ fn live() -> Arc<Live> {
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
         {
+            LIVE_SLAB_LAST_MS.store(crate::host::now_ms(), Ordering::Release);
             return live.clone();
         }
         let cap = m.as_ref().map_or(0, BTreeMap::len);
@@ -1700,6 +1769,7 @@ fn live() -> Arc<Live> {
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.replace((at, live.clone()));
+    LIVE_SLAB_LAST_MS.store(crate::host::now_ms(), Ordering::Release);
     drop(kept);
     drop(old);
     live
@@ -3208,9 +3278,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
     let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(dests.len());
     let fast_build = rehydrate_fast_build();
+    let compact_prebuilt = compact_prebuilt_rt();
     for (i, d, dest) in dests {
         if let Some(mut job) = job(&mut shadows, dest, d + 8) {
-            job.flags &= !0x20;
+            job.flags = rehydrate_flags(job.flags, job.top, compact_prebuilt);
             if fast_build {
                 job.flags = apply_rehydrate_fast_build(job.top, job.flags);
             }
@@ -3373,6 +3444,7 @@ fn prepare_copied(
             range: range.clone(),
             ranges,
             compactable,
+            compacting: false,
             compacted,
             updated,
         },
@@ -4259,8 +4331,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     }
     let _with = larp_tracy::zone!("rt record: with_recording (all)");
     let done = crate::list::with_recording(title_list, |l, state| {
-        if l.list.cast::<ID3D12GraphicsCommandList4>().is_err() {
+        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
+        };
+        if compact_prebuilt_rt() && !rehydrate && has_top {
+            compact_prebuilt(l, &l4);
         }
         let prepared = prepare_record(ready, copies, jobs, rehydrate, Some(l));
         record_prepared_batch_on(l, state, vec![prepared], false);
@@ -4546,6 +4621,7 @@ fn prepare_record(
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
+                    s.compacting,
                 )
             });
             let mut flags = job.flags;
@@ -4582,7 +4658,16 @@ fn prepare_record(
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
                 None => match mapped.filter(|s| {
-                    s.0 == job.top && s.5.as_ref().is_some_and(|l| updating || l.len >= info.ResultDataMaxSizeInBytes)
+                    // Never reuse a lease while an async compaction copy is reading it.
+                    s.5.as_ref().is_some_and(|l| {
+                        can_reuse_slab_in_place(
+                            s.0 == job.top,
+                            s.8,
+                            updating,
+                            l.len,
+                            info.ResultDataMaxSizeInBytes,
+                        )
+                    })
                 }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -4743,6 +4828,7 @@ fn prepare_record(
                     range,
                     ranges: ranges.clone(),
                     compactable: stored_compactable,
+                    compacting: false,
                     compacted,
                     updated,
                 },
@@ -5878,6 +5964,392 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
 fn scoped_rt_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_RT_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+}
+
+// Prebuilt BLAS compaction ported from `xSavunBeyHD/redline` commits 1e968e05 and fd93a587
+// (originally `JCLDEVER/vodka-radeon` `1d572cb` and `ka1qux/clancy-larp` `0d66ded8f507`, GPL-3.0-or-later).
+const ALLOW_UPDATE: u32 = 0x1;
+const PERFORM_UPDATE: u32 = 0x20;
+
+fn parse_compact_prebuilt_rt(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Default ON for native Windows AMD RDNA 2 (RX 6000) and RDNA 3 (RX 7000);
+/// strictly OFF on RDNA 4 (RX 9000) and Wine unless explicitly forced via
+/// `LARP_RT_COMPACT_PREBUILT=1`.
+fn compact_prebuilt_rt_for(asked: Option<bool>, amd: bool, wine: bool, rdna2_or_3: bool) -> bool {
+    asked.unwrap_or(amd && !wine && rdna2_or_3)
+}
+
+fn compact_prebuilt_rt() -> bool {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    let asked = *ENV.get_or_init(|| {
+        parse_compact_prebuilt_rt(std::env::var("LARP_RT_COMPACT_PREBUILT").ok().as_deref())
+    });
+    let ready = crate::host::host().is_some();
+    let on = match asked {
+        Some(on) => on,
+        None if ready => *AUTO.get_or_init(|| {
+            compact_prebuilt_rt_for(
+                None,
+                larp_shader::emit::host_is_amd(),
+                crate::host::on_wine(),
+                crate::host::host_is_rdna2_or_3(),
+            )
+        }),
+        None => false,
+    };
+    if asked.is_some() || AUTO.get().is_some() {
+        LOGGED.get_or_init(|| {
+            tracing::info!(
+                on,
+                auto = asked.is_none(),
+                rdna2_or_3 = crate::host::host_is_rdna2_or_3(),
+                "host ray tracing: prebuilt BLAS compaction (LARP_RT_COMPACT_PREBUILT)"
+            );
+        });
+    }
+    on
+}
+
+fn rehydrate_flags(flags: u32, top: bool, enabled: bool) -> u32 {
+    let flags = flags & !PERFORM_UPDATE;
+    if enabled && !top && flags & ALLOW_UPDATE == 0 {
+        flags | ALLOW_COMPACTION
+    } else {
+        flags
+    }
+}
+
+fn can_reuse_slab_in_place(
+    same_level: bool,
+    compacting: bool,
+    updating: bool,
+    lease_len: u64,
+    needed: u64,
+) -> bool {
+    same_level && !compacting && (updating || lease_len >= needed)
+}
+
+fn compact_worthwhile(size: u64, len: u64) -> bool {
+    size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len - len.div_ceil(10))
+}
+
+fn compact_most(pressure: bool) -> usize {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    LIMIT
+        .get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok())
+        .unwrap_or(if pressure { 256 } else { 64 })
+}
+
+fn rt_compact_pressure(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used > f.target())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompactCandidate {
+    name: u64,
+    build_gen: u64,
+    old_len: u64,
+    size: u64,
+}
+
+impl CompactCandidate {
+    fn priority(&self, regular: u64) -> std::cmp::Reverse<(bool, u64, u64)> {
+        std::cmp::Reverse((
+            self.old_len > regular / 2,
+            self.old_len.saturating_sub(self.size.next_multiple_of(256)),
+            self.name,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct CompactBudget {
+    frame: u64,
+    bytes: u64,
+}
+
+impl CompactBudget {
+    fn reserve(&mut self, frame: u64, pressure: bool, found: &mut Vec<CompactCandidate>) {
+        if self.frame < frame {
+            self.frame = frame;
+            self.bytes = 0;
+        }
+        let limit = if pressure { 128 << 20 } else { 64 << 20 };
+        for (i, c) in found.iter().enumerate() {
+            if self.bytes != 0 && self.bytes.saturating_add(c.old_len) > limit {
+                found.truncate(i);
+                break;
+            }
+            self.bytes += c.old_len;
+        }
+    }
+}
+
+struct PrebuiltCompaction {
+    name: u64,
+    from_build_gen: u64,
+    old_gpu: u64,
+    old_lease: Arc<Lease>,
+    old_resource: ID3D12Resource,
+    new_lease: Arc<Lease>,
+    size: u64,
+}
+
+struct RetiredPrebuilt {
+    _old: Vec<(Arc<Lease>, ID3D12Resource)>,
+    _copies: Vec<PrebuiltCompaction>,
+}
+
+// SAFETY: D3D12 objects and `Arc<Lease>` are free-threaded.
+unsafe impl Send for RetiredPrebuilt {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrebuiltDropAction {
+    RestoreCompactable,
+    SwapAndRetire,
+    Skip,
+}
+
+fn prebuilt_drop_action(
+    submitted: bool,
+    cur_build_gen: u64,
+    cur_gpu: u64,
+    cur_top: bool,
+    cur_compactable: bool,
+    from_build_gen: u64,
+    old_gpu: u64,
+) -> PrebuiltDropAction {
+    let matches = cur_build_gen == from_build_gen && cur_gpu == old_gpu && !cur_top;
+    if !submitted {
+        if matches {
+            PrebuiltDropAction::RestoreCompactable
+        } else {
+            PrebuiltDropAction::Skip
+        }
+    } else if matches && !cur_compactable {
+        PrebuiltDropAction::SwapAndRetire
+    } else {
+        PrebuiltDropAction::Skip
+    }
+}
+
+struct PrebuiltLanded {
+    copies: Vec<PrebuiltCompaction>,
+    submitted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+// SAFETY: D3D12 objects and Arc<Lease> are free-threaded; Landed drops only
+// after the command list executing the compaction copies has finished on GPU
+// (or is dropped unsubmitted, in which case `submitted` is false and claimed
+// entries have `compactable` restored).
+unsafe impl Send for PrebuiltLanded {}
+
+impl Drop for PrebuiltLanded {
+    fn drop(&mut self) {
+        let copies = std::mem::take(&mut self.copies);
+        let submitted = self.submitted.load(Ordering::Acquire);
+        let mut to_retire: Vec<(Arc<Lease>, ID3D12Resource)> = Vec::new();
+        let (mut count, mut from, mut to) = (0u64, 0u64, 0u64);
+        {
+            let mut guard = map();
+            if let Some(m) = guard.as_mut() {
+                for c in &copies {
+                    let Some(s) = m.get_mut(&c.name) else { continue };
+                    match prebuilt_drop_action(
+                        submitted,
+                        s.build_gen,
+                        s.gpu,
+                        s.top,
+                        s.compactable,
+                        c.from_build_gen,
+                        c.old_gpu,
+                    ) {
+                        PrebuiltDropAction::RestoreCompactable => {
+                            s.compactable = true;
+                            s.compacting = false;
+                        }
+                        PrebuiltDropAction::SwapAndRetire => {
+                            let old_lease = s.lease.replace(c.new_lease.clone());
+                            let old_resource = std::mem::replace(&mut s.resource, c.new_lease.resource.clone());
+                            from += s.size;
+                            to += c.size;
+                            count += 1;
+                            s.gpu = c.new_lease.gpu;
+                            s.size = c.size;
+                            s.compactable = false;
+                            s.compacting = false;
+                            s.compacted = None;
+                            s.updated = None;
+                            s.in_place_ready = false;
+                            s.prev_live = None;
+                            s.build_gen = BUILD_GEN.fetch_add(1, Ordering::Relaxed);
+                            if let Some(l) = old_lease {
+                                to_retire.push((l, old_resource));
+                            }
+                        }
+                        PrebuiltDropAction::Skip => {}
+                    }
+                }
+                if count > 0 {
+                    BOTTOMS.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+        if count > 0 {
+            C[C_COMPACTED].fetch_add(count, Ordering::Relaxed);
+            C[C_COMPACTED_FROM].fetch_add(from, Ordering::Relaxed);
+            C[C_COMPACTED_TO].fetch_add(to, Ordering::Relaxed);
+        }
+        // Hold old leases and resources past all in-flight GPU submissions
+        // outside `map()` so no active TLAS/trace can read overwritten bytes.
+        if submitted {
+            crate::host::retire(RetiredPrebuilt { _old: to_retire, _copies: copies });
+        }
+    }
+}
+
+fn prebuilt_candidates(most: usize, largest_first: bool) -> Vec<CompactCandidate> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut found = Vec::new();
+    if most == 0 {
+        return found;
+    }
+    let guard = map_read();
+    let Some(m) = guard.as_ref() else { return found };
+    let start = NEXT.load(Ordering::Relaxed);
+    let mut next = start;
+    let scan = if largest_first { 4096 } else { most.max(1024) };
+    for (&name, s) in m.range(start..).chain(m.range(..start)).take(scan) {
+        next = name.wrapping_add(1);
+        if s.top || s.updatable || !s.compactable || s.compacting {
+            continue;
+        }
+        if !s.recorded.submitted.load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(lease) = s.lease.as_ref() else { continue };
+        let Some(size) = s.compacted_size() else { continue };
+        if !compact_worthwhile(size, lease.len) {
+            continue;
+        }
+        found.push(CompactCandidate { name, build_gen: s.build_gen, old_len: lease.len, size });
+        if !largest_first && found.len() == most {
+            break;
+        }
+    }
+    NEXT.store(next, Ordering::Relaxed);
+    drop(guard);
+    if largest_first {
+        let regular = SLAB;
+        if found.len() > most {
+            found.select_nth_unstable_by_key(most, |c| c.priority(regular));
+            found.truncate(most);
+        }
+        found.sort_unstable_by_key(|c| c.priority(regular));
+    }
+    found
+}
+
+fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
+    static BUDGET: Mutex<CompactBudget> = Mutex::new(CompactBudget { frame: 0, bytes: 0 });
+    let pressure = rt_compact_pressure(crate::cardmem::figures());
+    let frame = crate::frame::current();
+    let mut found = prebuilt_candidates(compact_most(pressure), pressure);
+    if found.is_empty() {
+        return;
+    }
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).reserve(frame, pressure, &mut found);
+    let mut taken = Vec::with_capacity(found.len());
+    for c in found {
+        // Allocate outside `map()`.
+        let Some(new_lease) = Lease::take(c.size) else { break };
+        taken.push((c, Arc::new(new_lease)));
+    }
+    if taken.is_empty() {
+        return;
+    }
+    let mut copies = Vec::with_capacity(taken.len());
+    {
+        let mut guard = map();
+        let Some(m) = guard.as_mut() else { return };
+        for (c, new_lease) in taken {
+            let Some(s) = m.get_mut(&c.name) else { continue };
+            if s.build_gen != c.build_gen
+                || s.top
+                || s.updatable
+                || !s.compactable
+                || s.compacting
+                || !s.recorded.submitted.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            let Some(old_lease) = s.lease.as_ref() else { continue };
+            let Some(now) = s.compacted_size() else { continue };
+            if now != c.size || now > new_lease.len {
+                continue;
+            }
+            let old_end = old_lease.gpu.saturating_add(old_lease.len);
+            let new_end = new_lease.gpu.saturating_add(new_lease.len);
+            let disjoint = old_end <= new_lease.gpu || new_end <= old_lease.gpu;
+            if !disjoint {
+                continue;
+            }
+            // Mark in-flight immediately so consecutive frames do not queue a
+            // duplicate compaction copy or reuse `old_lease` in place;
+            // PrebuiltLanded restores it if dropped without being submitted.
+            s.compactable = false;
+            s.compacting = true;
+            copies.push(PrebuiltCompaction {
+                name: c.name,
+                from_build_gen: c.build_gen,
+                old_gpu: old_lease.gpu,
+                old_lease: old_lease.clone(),
+                old_resource: s.resource.clone(),
+                new_lease,
+                size: now,
+            });
+        }
+    }
+    if copies.is_empty() {
+        return;
+    }
+    let submitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = submitted.clone();
+    l.defer_host(move || mark.store(true, Ordering::Release));
+    let before = uav_barriers_or_global(copies.iter().flat_map(|c| [&c.old_resource, &c.new_lease.resource]));
+    let after = uav_barriers_or_global(copies.iter().map(|c| &c.new_lease.resource));
+    crate::host::trail(|| {
+        let from: u64 = copies.iter().map(|c| c.old_lease.len).sum();
+        let to: u64 = copies.iter().map(|c| c.size).sum();
+        format!("prebuilt BLAS compaction: {} copies, {from} to {to} bytes", copies.len())
+    });
+    l.note_rt_write();
+    // SAFETY: open list, disjoint slab leases held alive until the list finishes on GPU.
+    unsafe {
+        l4.ResourceBarrier(&before);
+        for c in &copies {
+            l4.CopyRaytracingAccelerationStructure(
+                c.new_lease.gpu,
+                c.old_gpu,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        }
+        l4.ResourceBarrier(&after);
+    }
+    for c in &copies {
+        l.keep(&c.old_resource);
+        l.keep(&c.new_lease.resource);
+    }
+    l.hold(Box::new(PrebuiltLanded { copies, submitted }));
 }
 
 /// Whether a global wait stands between the position copies and the builds: NVIDIA under Wine.
@@ -8241,5 +8713,121 @@ mod triangles_shader_tests {
         let b_sync = bottoms.load(Ordering::Acquire);
         let _sync_refit = insert_entry(&mut map, &bottoms, 0x200, 8, 7007, true);
         assert_eq!(bottoms.load(Ordering::Acquire), b_sync);
+    }
+
+    #[test]
+    fn compact_prebuilt_rt_defaults_to_rdna2_and_rdna3_only_with_env_override() {
+        for unset in [None, Some(""), Some("auto")] {
+            assert_eq!(parse_compact_prebuilt_rt(unset), None);
+        }
+        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
+            assert_eq!(parse_compact_prebuilt_rt(on), Some(true));
+        }
+        for off in [Some("0"), Some("off"), Some("False"), Some("no")] {
+            assert_eq!(parse_compact_prebuilt_rt(off), Some(false));
+        }
+        assert!(compact_prebuilt_rt_for(None, true, false, true));
+        assert!(!compact_prebuilt_rt_for(None, true, false, false));
+        assert!(!compact_prebuilt_rt_for(None, true, true, true));
+        assert!(!compact_prebuilt_rt_for(None, false, false, false));
+        assert!(!compact_prebuilt_rt_for(Some(false), true, false, true));
+        assert!(compact_prebuilt_rt_for(Some(true), true, false, false));
+        assert!(compact_prebuilt_rt_for(Some(true), true, true, true));
+    }
+
+    #[test]
+    fn compact_prebuilt_helpers_filter_flags_ratio_and_frame_budget() {
+        assert_eq!(rehydrate_flags(PERFORM_UPDATE, false, true), ALLOW_COMPACTION);
+        assert_eq!(rehydrate_flags(PERFORM_UPDATE | ALLOW_UPDATE, false, true), ALLOW_UPDATE);
+        assert_eq!(rehydrate_flags(PERFORM_UPDATE, true, true), 0);
+        assert_eq!(rehydrate_flags(PERFORM_UPDATE, false, false), 0);
+
+        assert!(!compact_worthwhile(0, 4096));
+        assert!(!compact_worthwhile(3800, 4096));
+        assert!(compact_worthwhile(3584, 4096));
+        assert!(compact_worthwhile(2048, 4096));
+
+        let mut budget = CompactBudget::default();
+        let make = |name, old_len| CompactCandidate { name, build_gen: 1, old_len, size: old_len / 2 };
+        let mut batch = vec![make(1, 50 << 20), make(2, 40 << 20)];
+        budget.reserve(10, false, &mut batch);
+        assert_eq!(batch.len(), 1);
+        let mut pressure_batch = vec![make(1, 80 << 20), make(2, 40 << 20), make(3, 40 << 20)];
+        budget.reserve(11, true, &mut pressure_batch);
+        assert_eq!(pressure_batch.len(), 2);
+        let mut huge = vec![make(1, 200 << 20), make(2, 1024)];
+        budget.reserve(12, false, &mut huge);
+        assert_eq!(huge.len(), 1);
+    }
+
+    #[test]
+    fn prebuilt_drop_action_swaps_claimed_entries_and_restores_unsubmitted() {
+        assert_eq!(
+            prebuilt_drop_action(true, 7, 0x1000, false, false, 7, 0x1000),
+            PrebuiltDropAction::SwapAndRetire
+        );
+        assert_eq!(
+            prebuilt_drop_action(false, 7, 0x1000, false, false, 7, 0x1000),
+            PrebuiltDropAction::RestoreCompactable
+        );
+        assert_eq!(
+            prebuilt_drop_action(true, 8, 0x1000, false, false, 7, 0x1000),
+            PrebuiltDropAction::Skip
+        );
+        assert_eq!(
+            prebuilt_drop_action(false, 8, 0x1000, false, false, 7, 0x1000),
+            PrebuiltDropAction::Skip
+        );
+        assert_eq!(
+            prebuilt_drop_action(true, 7, 0x2000, false, false, 7, 0x1000),
+            PrebuiltDropAction::Skip
+        );
+        assert_eq!(
+            prebuilt_drop_action(true, 7, 0x1000, true, false, 7, 0x1000),
+            PrebuiltDropAction::Skip
+        );
+        assert_eq!(
+            prebuilt_drop_action(true, 7, 0x1000, false, true, 7, 0x1000),
+            PrebuiltDropAction::Skip
+        );
+    }
+
+    #[test]
+    fn rt_trim_live_respects_flag_and_idle_window() {
+        assert!(rt_trim_live_enabled_from(None));
+        assert!(rt_trim_live_enabled_from(Some("1")));
+        assert!(!rt_trim_live_enabled_from(Some("0")));
+        assert!(!rt_trim_live_enabled_from(Some("off")));
+        assert!(!should_trim_live_slab(false, 100, 100 + LIVE_SLAB_IDLE_MS));
+        assert!(!should_trim_live_slab(true, 0, 10_000));
+        assert!(!should_trim_live_slab(true, 100, 100 + LIVE_SLAB_IDLE_MS - 1));
+        assert!(should_trim_live_slab(true, 100, 100 + LIVE_SLAB_IDLE_MS));
+    }
+
+    #[test]
+    fn trim_stale_live_pair_releases_both_slots_and_drops_arc_refcount() {
+        let shared = Arc::new(());
+        let weak = Arc::downgrade(&shared);
+        let live = std::sync::RwLock::new(Some((1u64, shared.clone())));
+        let slab = Mutex::new(Some(shared));
+        let last_ms = AtomicU64::new(500);
+
+        assert_eq!(weak.strong_count(), 2);
+        assert!(!trim_stale_pair(&live, &slab, &last_ms, false, 500 + LIVE_SLAB_IDLE_MS));
+        assert_eq!(weak.strong_count(), 2);
+        assert!(!trim_stale_pair(&live, &slab, &last_ms, true, 500 + LIVE_SLAB_IDLE_MS - 1));
+        assert_eq!(weak.strong_count(), 2);
+        assert!(trim_stale_pair(&live, &slab, &last_ms, true, 500 + LIVE_SLAB_IDLE_MS));
+        assert!(live.read().unwrap().is_none());
+        assert!(slab.lock().unwrap().is_none());
+        assert_eq!(last_ms.load(Ordering::Acquire), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn in_place_slab_reuse_is_forbidden_while_compacting() {
+        assert!(can_reuse_slab_in_place(true, false, false, 4096, 2048));
+        assert!(!can_reuse_slab_in_place(true, true, false, 4096, 2048));
+        assert!(!can_reuse_slab_in_place(true, true, true, 4096, 2048));
     }
 }

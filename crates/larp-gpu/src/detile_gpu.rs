@@ -18,7 +18,7 @@ cbuffer Params : register(b0) {
 };
 ByteAddressBuffer tiled : register(t0);
 RWByteAddressBuffer out_bytes : register(u0);
-[numthreads(64, 1, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint x = id.x, y = id.y;
     if (x >= width || y >= height) return;
@@ -45,7 +45,8 @@ struct Pass {
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
-const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// 16 MiB covers full 4096x4096 BC7/BC5/BC3/BC6H mip 0 detiles on GPU.
+const SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
@@ -55,7 +56,16 @@ struct Scratch<T> {
 // burst. Driver work there can block command recording for hundreds of ms.
 // Keep a small reusable pool. Overflow is detiled on the requesting CPU
 // worker, which already has the complete source data.
-const SCRATCH_ARENAS: usize = 2;
+const SCRATCH_ARENAS_TIGHT: usize = 2;
+const SCRATCH_ARENAS_WIDE: usize = 3;
+
+fn max_scratch_arenas() -> usize {
+    if crate::cardmem::tight_budget() {
+        SCRATCH_ARENAS_TIGHT
+    } else {
+        SCRATCH_ARENAS_WIDE
+    }
+}
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
@@ -77,12 +87,13 @@ fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    output_buffer_in(&SCRATCH, bytes, max_scratch_arenas(), make)
 }
 
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
+    max_arenas: usize,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
@@ -103,7 +114,7 @@ fn output_buffer_in<T: Clone>(
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
     }
-    if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+    if pool.creating || pool.arenas.len() >= max_arenas {
         return None;
     }
     pool.creating = true;
@@ -251,6 +262,16 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 ///
 /// The caller must provide an open graphics command list.
 // SAFETY: caller supplies an open list.
+#[cfg(test)]
+// SAFETY: caller supplies an open list and `pass` lives through the call.
+unsafe fn bind_pass_with(pass: &Pass, list: &ID3D12GraphicsCommandList) {
+    // SAFETY: caller supplies an open list and valid pass.
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+    }
+}
+
 pub(crate) unsafe fn bind_pass(list: &ID3D12GraphicsCommandList) -> bool {
     let Some(pass) = pass() else { return false };
     // SAFETY: the list is open and `pass` is `'static`.
@@ -283,7 +304,11 @@ pub(crate) unsafe fn dispatch_only(list: &ID3D12GraphicsCommandList, prepared: &
             2,
             prepared.output.GetGPUVirtualAddress() + prepared.output_at,
         );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        list.Dispatch(
+            prepared.params[0].div_ceil(8),
+            prepared.params[1].div_ceil(8),
+            1,
+        );
     }
 }
 
@@ -330,7 +355,7 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
         return false;
     };
     d.dimension == Dimension::Tex2d
-        && d.depth == 1
+        && d.depth >= 1
         && !layout.thick
         && d.samples == 1
         && d.block == 4
@@ -352,7 +377,7 @@ mod tests {
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
         let pool = Mutex::new(ScratchPool::new());
         let make = |size| pool.try_lock().ok().map(|_| size);
-        let reserve = |size| output_buffer_in(&pool, size, make);
+        let reserve = |size| output_buffer_in(&pool, size, SCRATCH_ARENAS_TIGHT, make);
         let first = reserve(1).unwrap();
         let rest = reserve(SCRATCH_BYTES - 512).unwrap();
         assert_eq!(rest.1, 512);
@@ -362,21 +387,26 @@ mod tests {
         drop(first);
         assert!(reserve(512).is_none());
         drop(rest);
-        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
+        let reused = output_buffer_in(&pool, 512, SCRATCH_ARENAS_TIGHT, |_| panic!("should reuse")).unwrap();
         assert_eq!(reused.1, 0);
         assert!(!Arc::ptr_eq(&second.2, &reused.2));
         assert!(reserve(SCRATCH_BYTES + 1).is_none());
         assert!(reserve(u64::MAX).is_none());
+        // Wide mode permits a third 16 MiB arena (covering 4K BC7 bursts).
+        let third = output_buffer_in(&pool, SCRATCH_BYTES, SCRATCH_ARENAS_WIDE, make).unwrap();
+        assert!(!Arc::ptr_eq(&second.2, &third.2));
+        assert!(!Arc::ptr_eq(&reused.2, &third.2));
+        assert!(output_buffer_in(&pool, SCRATCH_BYTES, SCRATCH_ARENAS_WIDE, make).is_none());
     }
 
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
+        assert!(output_buffer_in(&pool, 512, SCRATCH_ARENAS_TIGHT, |_| {
+            assert!(output_buffer_in(&pool, 512, SCRATCH_ARENAS_TIGHT, |_| panic!("concurrent allocation")).is_none());
             None
         }).is_none());
-        assert!(output_buffer_in(&pool, 512, Some).is_some());
+        assert!(output_buffer_in(&pool, 512, SCRATCH_ARENAS_TIGHT, Some).is_some());
     }
 
     fn layout(
@@ -416,6 +446,7 @@ mod tests {
     fn supports_only_addressable_large_2d_bc_mips() {
         use Dimension::{Tex2d, Tex3d};
         assert!(supports(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 1), 0));
+        assert!(supports(&layout(Swizzle::SW_64KB_S, Tex2d, 512, 512, 6), 0));
         for (swizzle, dimension, width, depth, mip) in [
             (Swizzle::SW_64KB_S_X, Tex2d, 512, 1, 0),
             (Swizzle::LINEAR, Tex2d, 512, 1, 0),
@@ -458,31 +489,35 @@ mod tests {
             Swizzle::SW_64KB_D,
         ] {
             for bpe in [8, 16] {
-                let layout = layout_with(swizzle, Dimension::Tex2d, 2048, 1536, 1, bpe, 4);
-                for mip in 0..layout.desc.mips {
-                    if !supports(&layout, mip) {
-                        continue;
-                    }
-                    let m = &layout.mips[mip as usize];
-                    let p = parameters(&layout, mip, 0).expect("shader parameters");
-                    let base = layout.offset(mip, 0, 0, 0).expect("base");
-                    for y in 0..m.height {
-                        for x in 0..m.width {
-                            let mut offset = ((y >> p[5]) * p[6] + (x >> p[4])) * p[7];
-                            for bit in 0..8 {
-                                if x & (1 << bit) != 0 {
-                                    offset |= p[8 + bit]
-                                }
-                                if y & (1 << bit) != 0 {
-                                    offset |= p[16 + bit]
+                for (width, height, depth) in [(2048, 1536, 1), (2048, 1536, 6), (1036, 780, 1)] {
+                    let layout = layout_with(swizzle, Dimension::Tex2d, width, height, depth, bpe, 4);
+                    for mip in 0..layout.desc.mips {
+                        if !supports(&layout, mip) {
+                            continue;
+                        }
+                        let m = &layout.mips[mip as usize];
+                        let p = parameters(&layout, mip, 0).expect("shader parameters");
+                        for slice in 0..depth {
+                            let base = layout.offset(mip, 0, 0, slice).expect("base");
+                            for y in 0..m.height {
+                                for x in 0..m.width {
+                                    let mut offset = ((y >> p[5]) * p[6] + (x >> p[4])) * p[7];
+                                    for bit in 0..8 {
+                                        if x & (1 << bit) != 0 {
+                                            offset |= p[8 + bit]
+                                        }
+                                        if y & (1 << bit) != 0 {
+                                            offset |= p[16 + bit]
+                                        }
+                                    }
+                                    assert_eq!(
+                                        u64::from(offset),
+                                        layout.offset(mip, x, y, slice).unwrap() - base,
+                                        "swizzle {:?} {bpe}B {width}x{height}d{depth} mip {mip} slice {slice} ({x},{y})",
+                                        swizzle
+                                    );
                                 }
                             }
-                            assert_eq!(
-                                u64::from(offset),
-                                layout.offset(mip, x, y, 0).unwrap() - base,
-                                "swizzle {:?} {bpe}B mip {mip} ({x},{y})",
-                                swizzle
-                            );
                         }
                     }
                 }
@@ -597,17 +632,21 @@ mod tests {
                 }
             }
 
-            for (width, height, bpe, swizzle, format) in [
-                (512, 512, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
-                (512, 512, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
-                (512, 512, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC4_UNORM),
-                (512, 512, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC5_UNORM),
-                (1024, 1024, 8, Swizzle::SW_64KB_D, DXGI_FORMAT_BC1_UNORM),
-                (1024, 1024, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
-                (384, 256, 16, Swizzle::SW_4KB_S, DXGI_FORMAT_BC6H_UF16),
-                (512, 512, 8, Swizzle::SW_4KB_D, DXGI_FORMAT_BC4_UNORM),
+            for (width, height, depth, slice, bpe, swizzle, format) in [
+                (512, 512, 1, 0, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
+                (512, 512, 1, 0, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
+                (512, 512, 1, 0, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC4_UNORM),
+                (512, 512, 1, 0, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC5_UNORM),
+                (1024, 1024, 1, 0, 8, Swizzle::SW_64KB_D, DXGI_FORMAT_BC1_UNORM),
+                (1024, 1024, 1, 0, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
+                (384, 256, 1, 0, 16, Swizzle::SW_4KB_S, DXGI_FORMAT_BC6H_UF16),
+                (512, 512, 1, 0, 8, Swizzle::SW_4KB_D, DXGI_FORMAT_BC4_UNORM),
+                // Non-multiple-of-8 block dimensions (131x131 blocks).
+                (524, 524, 1, 0, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
+                // 2D array texture, non-zero slice.
+                (512, 512, 4, 2, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
             ] {
-                let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
+                let layout = layout_with(swizzle, Dimension::Tex2d, width, height, depth, bpe, 1);
                 assert!(supports(&layout, 0));
                 let m = &layout.mips[0];
                 let row_bytes = m.width as usize * bpe as usize;
@@ -685,9 +724,10 @@ mod tests {
                 raw.Map(0, None, Some(&mut ptr)).expect("map upload");
                 std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr.cast::<u8>(), tiled.len());
                 raw.Unmap(0, None);
+                let raw_at = layout.offset(0, 0, 0, slice).expect("slice offset");
                 let prepared = Prepared {
                     raw,
-                    raw_at: 0,
+                    raw_at,
                     output,
                     output_at,
                     _scratch: scratch,
@@ -731,7 +771,7 @@ mod tests {
 
                 let mut expected = vec![0u8; row_bytes * m.height as usize];
                 layout
-                    .detile(&tiled, 0, 0, &mut expected, row_bytes, 0)
+                    .detile(&tiled, 0, slice, &mut expected, row_bytes, 0)
                     .expect("CPU detile");
                 let mut ptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut ptr)).expect("map readback");
@@ -740,7 +780,7 @@ mod tests {
                     assert_eq!(
                         &bytes[y * row_pitch..y * row_pitch + row_bytes],
                         &expected[y * row_bytes..(y + 1) * row_bytes],
-                        "{width}x{height} {bpe}B swizzle {:?}, row {y}",
+                        "{width}x{height} d{depth} s{slice} {bpe}B swizzle {:?}, row {y}",
                         swizzle
                     );
                 }
@@ -765,11 +805,188 @@ mod tests {
                 }
                 assert!(
                     errors.is_empty(),
-                    "D3D12 debug errors for {width}x{height} {bpe}B {:?}: {errors:?}",
+                    "D3D12 debug errors for {width}x{height} d{depth} s{slice} {bpe}B {:?}: {errors:?}",
                     swizzle
                 );
                 messages.ClearStoredMessages();
             }
+
+            // Verify batched wave execution using `bind_pass_with` +
+            // `dispatch_only` into disjoint ranges of one scratch arena.
+            let make_output = |size| {
+                Some(buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    size,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ))
+            };
+            let specs = [
+                (524u32, 524u32, 16u32, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM, 0x1234_5678u32),
+                (512u32, 512u32, 8u32, Swizzle::SW_64KB_D, DXGI_FORMAT_BC1_UNORM, 0x9ABC_DEF0u32),
+            ];
+            let mut jobs = Vec::new();
+            for (width, height, bpe, swizzle, format, mut seed) in specs {
+                let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
+                let m = &layout.mips[0];
+                let row_bytes = m.width as usize * bpe as usize;
+                let row_pitch = row_bytes.next_multiple_of(256);
+                let output_bytes = row_pitch * m.height as usize;
+                let texture_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width as u64,
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    ..Default::default()
+                };
+                let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                device.GetCopyableFootprints(
+                    &texture_desc, 0, 1, 0, Some(&mut footprint), None, None, None,
+                );
+                let texture = resource(
+                    &device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &texture_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let raw = buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    layout.size,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let (output, output_at, scratch) =
+                    output_buffer(output_bytes as u64, make_output).expect("batched scratch");
+                let readback = buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    output_bytes as u64,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let mut tiled = vec![0u8; layout.size as usize];
+                for byte in &mut tiled {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    *byte = seed as u8;
+                }
+                let mut ptr = std::ptr::null_mut();
+                raw.Map(0, None, Some(&mut ptr)).expect("map upload");
+                std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr.cast::<u8>(), tiled.len());
+                raw.Unmap(0, None);
+                let prepared = Prepared {
+                    raw,
+                    raw_at: 0,
+                    output,
+                    output_at,
+                    _scratch: scratch,
+                    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: output_at,
+                        ..footprint
+                    },
+                    params: parameters(&layout, 0, row_pitch as u32).expect("parameters"),
+                };
+                jobs.push((layout, tiled, row_bytes, row_pitch, output_bytes, footprint, texture, readback, prepared));
+            }
+            assert!(Arc::ptr_eq(&jobs[0].8._scratch, &jobs[1].8._scratch));
+            let arena = jobs[0].8.output.clone();
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("list");
+            list.ResourceBarrier(&[crate::host::transition(
+                &arena,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            bind_pass_with(&pass, &list);
+            for job in &jobs {
+                dispatch_only(&list, &job.8);
+            }
+            list.ResourceBarrier(&[crate::host::transition(
+                &arena,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            for job in &jobs {
+                let texture_location = copy_location(&job.6, None);
+                let output_location = copy_location(&job.8.output, Some(job.8.footprint));
+                list.CopyTextureRegion(&texture_location, 0, 0, 0, &output_location, None);
+            }
+            list.ResourceBarrier(&[crate::host::transition(
+                &arena,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            for job in &jobs {
+                list.ResourceBarrier(&[crate::host::transition(
+                    &job.6,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let texture_location = copy_location(&job.6, None);
+                let readback_location = copy_location(&job.7, Some(job.5));
+                list.CopyTextureRegion(&readback_location, 0, 0, 0, &texture_location, None);
+            }
+            list.Close().expect("close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
+            let fence: ID3D12Fence =
+                device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let event = CreateEventW(None, false, false, None).expect("event");
+            queue.Signal(&fence, 1).expect("signal");
+            fence.SetEventOnCompletion(1, event).expect("fence event");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+
+            for (idx, (layout, tiled, row_bytes, row_pitch, output_bytes, _, _, readback, _)) in
+                jobs.iter().enumerate()
+            {
+                let h = layout.mips[0].height as usize;
+                let mut expected = vec![0u8; row_bytes * h];
+                layout
+                    .detile(tiled, 0, 0, &mut expected, *row_bytes, 0)
+                    .expect("CPU detile");
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), *output_bytes);
+                for y in 0..h {
+                    assert_eq!(
+                        &bytes[y * row_pitch..y * row_pitch + row_bytes],
+                        &expected[y * row_bytes..(y + 1) * row_bytes],
+                        "batched job {idx} row {y}"
+                    );
+                }
+                readback.Unmap(0, None);
+            }
+            let mut errors = Vec::new();
+            for i in 0..messages.GetNumStoredMessages() {
+                let mut size = 0;
+                if messages.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut storage = vec![0u64; size.div_ceil(8)];
+                let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if messages.GetMessage(i, Some(message), &mut size).is_ok()
+                    && (*message).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+                {
+                    let text = std::slice::from_raw_parts(
+                        (*message).pDescription,
+                        (*message).DescriptionByteLength,
+                    );
+                    errors.push(String::from_utf8_lossy(text).into_owned());
+                }
+            }
+            assert!(errors.is_empty(), "batched D3D12 debug errors: {errors:?}");
+            messages.ClearStoredMessages();
         }
     }
 }

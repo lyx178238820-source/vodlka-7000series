@@ -129,10 +129,17 @@ pub(crate) enum Kind {
     /// of [`FIXED_TILE_HEAP`] apart from the buffers a frame makes (LarpCity
     /// #5692). Chosen by [`tiles`] only; callers ask for [`Kind::Card`].
     CardTilesFixed = 4,
+    /// The card's memory for `Pool::RayTracing` buffers (`crate::rt`):
+    /// isolated from `Copies`/`Bind` so RT bursts drain and return empty
+    /// heaps to Windows without pinning larger shared card heaps
+    /// (ported from `xSavunBeyHD/redline` `07271cf4`, GPL-3.0-or-later).
+    CardRt = 5,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 5;
+const KINDS: usize = 6;
+/// The kinds whose heaps are in the card's own memory.
+const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardRt];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -141,6 +148,112 @@ const KINDS: usize = 5;
 /// (LarpCity PR #5691.)
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
+
+/// Default `Kind::CardRt` heap sizes (32 MiB on >= 10 GiB / unknown cards,
+/// 8 MiB under 10 GiB; `LARP_RT_CARD_HEAP_MB` overrides with `4|8|16|32|64`
+/// or `0|off|false|no` to disable isolation and route back to `Kind::Card`).
+/// Ported from `xSavunBeyHD/redline` `07271cf4` (GPL-3.0-or-later).
+const RT_CARD_HEAP: u64 = 32 << 20;
+const RT_SMALL_CARD_HEAP: u64 = 8 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RtHeapConfig {
+    Auto,
+    Disabled,
+    Fixed(u64),
+}
+
+fn parse_rt_card_heap(raw: Option<&str>) -> RtHeapConfig {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RtHeapConfig::Auto;
+    };
+    if matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return RtHeapConfig::Disabled;
+    }
+    match s.parse::<u64>().ok() {
+        Some(mb) if [4, 8, 16, 32, 64].contains(&mb) => RtHeapConfig::Fixed(mb << 20),
+        _ => RtHeapConfig::Auto,
+    }
+}
+
+fn rt_heap_size_for(dedicated: u64, cfg: RtHeapConfig) -> Option<u64> {
+    match cfg {
+        RtHeapConfig::Disabled => None,
+        RtHeapConfig::Fixed(bytes) => Some(bytes),
+        RtHeapConfig::Auto => Some(if dedicated != 0 && dedicated < SMALL_CARD {
+            RT_SMALL_CARD_HEAP
+        } else {
+            RT_CARD_HEAP
+        }),
+    }
+}
+
+fn rt_heap_config() -> RtHeapConfig {
+    static CFG: std::sync::OnceLock<RtHeapConfig> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let cfg = parse_rt_card_heap(std::env::var("LARP_RT_CARD_HEAP_MB").ok().as_deref());
+        if cfg == RtHeapConfig::Disabled {
+            tracing::info!("card heaps: Kind::CardRt isolation disabled (LARP_RT_CARD_HEAP_MB=0)");
+        }
+        cfg
+    })
+}
+
+fn rt_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let cfg = rt_heap_config();
+    let Some(host) = crate::host::host() else {
+        return rt_heap_size_for(0, cfg).unwrap_or(RT_CARD_HEAP);
+    };
+    *SIZE.get_or_init(|| {
+        let size = rt_heap_size_for(host.adapter_memory(), cfg).unwrap_or(RT_CARD_HEAP);
+        tracing::info!(
+            heap_mb = size >> 20,
+            auto = matches!(cfg, RtHeapConfig::Auto),
+            "card heaps: Kind::CardRt size (LARP_RT_CARD_HEAP_MB)"
+        );
+        size
+    })
+}
+
+fn rt_buffer_kind_with(kind: Kind, pool: crate::hostmem::Pool, isolated: bool) -> Kind {
+    if isolated && kind == Kind::Card && pool == crate::hostmem::Pool::RayTracing {
+        Kind::CardRt
+    } else {
+        kind
+    }
+}
+
+fn rt_buffer_kind(kind: Kind, pool: crate::hostmem::Pool) -> Kind {
+    rt_buffer_kind_with(kind, pool, rt_heap_config() != RtHeapConfig::Disabled)
+}
+
+/// Largest placed buffer allowed in a heap of `kind` and `heap_bytes`.
+/// For `CardRt`, cap at half the heap so large allocations fall back to
+/// committed buffers and return straight to Windows on drop.
+fn max_piece_for_size(kind: Kind, heap_bytes: u64) -> u64 {
+    match kind {
+        Kind::CardRt => (heap_bytes / 2).min(MOST),
+        _ => MOST,
+    }
+}
+
+fn max_piece_for(kind: Kind) -> u64 {
+    match kind {
+        Kind::CardRt => max_piece_for_size(kind, heap_size_of(kind)),
+        _ => MOST,
+    }
+}
+
+/// Free bytes currently held inside each card-memory heap kind:
+/// `[Card, CardTilesFixed, CardRt]`.
+pub(crate) fn free_by_card_kind() -> [u64; 3] {
+    let pools = pools();
+    CARD_KINDS.map(|k| pools[k as usize].heaps.iter().flatten().map(|h| h.free_bytes).sum())
+}
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
@@ -166,6 +279,7 @@ fn heap_size() -> u64 {
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => fixed_tile_heap_size(),
+        Kind::CardRt => rt_heap_size(),
         _ => heap_size(),
     }
 }
@@ -178,7 +292,7 @@ impl Kind {
 
     /// Whether its heaps are in the card's own memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardTilesFixed)
+        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::CardRt)
     }
 }
 
@@ -515,7 +629,7 @@ fn grow_sized(
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed => {
+            Kind::Card | Kind::CardTilesFixed | Kind::CardRt => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -734,10 +848,11 @@ mod tests {
 
     #[test]
     fn fixed_chunks_have_small_card_heaps_of_their_own() {
-        assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card());
+        assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card() && Kind::CardRt.on_card());
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
-        assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
+        assert!(matches!(Kind::CardRt.place(), crate::hostmem::Place::Card));
+        assert_eq!(Kind::CardRt as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), fixed_tile_heap_size());
         assert_eq!(heap_size_of(Kind::Card), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
@@ -895,8 +1010,9 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    let kind = rt_buffer_kind(kind, pool);
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > max_piece_for(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
