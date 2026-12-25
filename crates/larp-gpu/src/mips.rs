@@ -2473,8 +2473,8 @@ pub(crate) fn submission() {
 // is on by default, so it can be A/B benchmarked.
 
 /// The most bytes and textures moved at one look.
-const COMPACT_MOST_BYTES: u64 = 32 << 20;
-const COMPACT_MOST_TEXTURES: usize = 48;
+const COMPACT_MOST_BYTES: u64 = 16 << 20;
+const COMPACT_MOST_TEXTURES: usize = 12;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
 /// (thousandths of its size).
 const COMPACT_HEAPS: usize = 64;

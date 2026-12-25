@@ -745,7 +745,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -773,7 +773,12 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
+fn should_trim_card_spares(urgent: bool, used: u64, target: u64, budget: u64) -> bool {
+    urgent || used > budget || used >= target.saturating_sub(256 << 20)
+}
+
+/// Releases cold, fully empty DEFAULT card heaps (`Card`, `CardTilesFixed`,
+/// `CardRt`) once VRAM use approaches the target or exceeds the budget.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
@@ -784,33 +789,37 @@ pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
     let urgent = crate::cardmem::take_urgent_trim();
     let over_budget = urgent || f.used > f.budget;
-    if !over_budget && (!crate::cardmem::tight_budget() || f.used < f.target()) {
+    if !should_trim_card_spares(urgent, f.used, f.target(), f.budget) {
         return;
     }
     let now = crate::host::now_ms();
     let mut released = Vec::new();
     {
         let mut pools = pools();
-        for slot in &mut pools[Kind::Card as usize].heaps {
-            let idle = slot.as_ref().is_some_and(|h| {
-                h.empty()
-                    && (urgent
-                        || if over_budget {
-                            h.empty_since.is_some_and(|since| now.saturating_sub(since) >= OVER_BUDGET_IDLE_MS)
-                        } else {
-                            spare_idle(h.empty_since, now)
-                        })
-            });
-            if idle {
-                released.extend(slot.take());
-                if !urgent {
-                    break;
+        for kind in CARD_KINDS {
+            for slot in &mut pools[kind as usize].heaps {
+                let idle = slot.as_ref().is_some_and(|h| {
+                    h.empty()
+                        && (urgent
+                            || if over_budget {
+                                h.empty_since.is_some_and(|since| now.saturating_sub(since) >= OVER_BUDGET_IDLE_MS)
+                            } else {
+                                spare_idle(h.empty_since, now)
+                            })
+                });
+                if idle {
+                    if let Some(h) = slot.take() {
+                        released.push((kind, h));
+                    }
+                    if !urgent {
+                        break;
+                    }
                 }
             }
         }
     }
-    for heap in released {
-        release(Kind::Card, Some(heap));
+    for (kind, heap) in released {
+        release(kind, Some(heap));
     }
 }
 
@@ -844,6 +853,17 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+    }
+
+    #[test]
+    fn card_spare_trim_covers_all_card_kinds_and_near_target_headroom() {
+        assert_eq!(CARD_KINDS, [Kind::Card, Kind::CardTilesFixed, Kind::CardRt]);
+        let budget = 16u64 << 30;
+        let target = budget - (512 << 20);
+        assert!(!should_trim_card_spares(false, target - (257 << 20), target, budget));
+        assert!(should_trim_card_spares(false, target - (256 << 20), target, budget));
+        assert!(should_trim_card_spares(false, budget + 1, target, budget));
+        assert!(should_trim_card_spares(true, 0, target, budget));
     }
 
     #[test]

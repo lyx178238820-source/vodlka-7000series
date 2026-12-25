@@ -174,12 +174,33 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+fn parse_card_budget_mb(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map_or(0, |mb| mb << 20)
+}
+
+fn env_card_budget() -> u64 {
+    static ENV_BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ENV_BUDGET.get_or_init(|| {
+        let bytes = parse_card_budget_mb(std::env::var("LARP_CARD_BUDGET_MB").ok().as_deref());
+        if bytes != 0 {
+            tracing::info!(
+                "card memory: budget {} MB (LARP_CARD_BUDGET_MB); the lower of it and the system's holds",
+                bytes >> 20
+            );
+        }
+        bytes
+    })
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
     let asked = ASKED.load(Relaxed);
+    let asked = if asked == 0 { env_card_budget() } else { asked };
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
@@ -924,5 +945,14 @@ mod tests {
         assert!(growth_fits(f, placed, grown, block));
         assert!(!growth_fits(f, placed + 1, grown, block));
         assert!(!growth_fits(f, placed, grown + 1, block));
+    }
+
+    #[test]
+    fn env_card_budget_mb_parses_positive_values() {
+        assert_eq!(parse_card_budget_mb(None), 0);
+        assert_eq!(parse_card_budget_mb(Some("")), 0);
+        assert_eq!(parse_card_budget_mb(Some("0")), 0);
+        assert_eq!(parse_card_budget_mb(Some("abc")), 0);
+        assert_eq!(parse_card_budget_mb(Some(" 15200 ")), 15200 << 20);
     }
 }
