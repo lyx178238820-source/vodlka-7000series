@@ -643,6 +643,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         let queued_reads = job.queued_reads;
         drop(lanes);
+        yield_to_translators();
         if on_ecores && queued_reads >= 24 {
             crate::modules::placement::bind_background_ecores(false);
             on_ecores = false;
@@ -684,6 +685,29 @@ fn work(scheduler: &'static Scheduler) {
         }
         scheduler.finished.notify_all();
     }
+}
+
+/// `LARP_DSTORAGE_YIELD_MS=N` (unset or 0: off; 20 at most): after starting
+/// a read outside the scheduler lock, a decompression worker waits on a
+/// condition variable (at most N ms, waking immediately when translators
+/// clear) while a title thread is blocked on list translators.
+fn yield_cap_ms() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ms = yield_ms_for(std::env::var("LARP_DSTORAGE_YIELD_MS").ok().as_deref());
+        if ms > 0 {
+            tracing::info!(ms, "DirectStorage: yielding to list translators (LARP_DSTORAGE_YIELD_MS)");
+        }
+        ms
+    })
+}
+
+fn yield_ms_for(asked: Option<&str>) -> u64 {
+    asked.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0).min(20)
+}
+
+fn yield_to_translators() {
+    larp_gpu::list::wait_while_translators_awaited(std::time::Duration::from_millis(yield_cap_ms()));
 }
 
 impl Lanes {
@@ -1782,6 +1806,17 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn yield_switch_is_off_by_default_and_capped() {
+        assert_eq!(yield_ms_for(None), 0);
+        assert_eq!(yield_ms_for(Some("0")), 0);
+        assert_eq!(yield_ms_for(Some("no")), 0);
+        assert_eq!(yield_ms_for(Some("abc")), 0);
+        assert_eq!(yield_ms_for(Some(" 4 ")), 4);
+        assert_eq!(yield_ms_for(Some("99")), 20);
+        assert_eq!(yield_ms_for(Some("500")), 20);
+    }
 
     #[test]
     fn reads_refused_for_want_of_a_resource_are_tried_again() {

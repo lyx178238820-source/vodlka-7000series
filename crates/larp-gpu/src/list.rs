@@ -3126,6 +3126,9 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub use thin::wait_while_translators_awaited;
+#[allow(unused_imports)]
+pub use thin::translators_awaited;
 /// Queue an external operation onto an open thin list in command order.
 pub(crate) use thin::{can_defer_external, defer_external_with, defer_rt_record};
 

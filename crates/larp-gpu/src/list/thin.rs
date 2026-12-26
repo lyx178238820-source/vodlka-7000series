@@ -46,6 +46,83 @@
 //! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
 //! translation).
 
+/// How many title threads are blocked on list translators now.
+/// Read by the DirectStorage workers' yield (`LARP_DSTORAGE_YIELD_MS`).
+static WAITING_ON_TRANSLATORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How many threads are actively sleeping inside [`wait_while_translators_awaited`].
+static TRANSLATOR_YIELD_SLEEPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TRANSLATOR_YIELD_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TRANSLATOR_YIELD_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Whether a title thread is blocked on list translators now.
+#[allow(dead_code)]
+pub fn translators_awaited() -> bool {
+    WAITING_ON_TRANSLATORS.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Waits until no title thread is blocked on list translators, or `cap` elapses.
+/// Returns immediately without locking when idle or when `cap` is zero.
+pub fn wait_while_translators_awaited(cap: std::time::Duration) {
+    use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+    if cap.is_zero() || WAITING_ON_TRANSLATORS.load(Acquire) == 0 {
+        return;
+    }
+    struct SleeperGuard;
+    impl SleeperGuard {
+        fn enter() -> Self {
+            TRANSLATOR_YIELD_SLEEPERS.fetch_add(1, SeqCst);
+            Self
+        }
+    }
+    impl Drop for SleeperGuard {
+        fn drop(&mut self) {
+            TRANSLATOR_YIELD_SLEEPERS.fetch_sub(1, Release);
+        }
+    }
+    let deadline = std::time::Instant::now().checked_add(cap);
+    let mut guard = TRANSLATOR_YIELD_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let _sleeper = SleeperGuard::enter();
+    while WAITING_ON_TRANSLATORS.load(SeqCst) != 0 {
+        if let Some(deadline) = deadline {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (g, res) =
+                TRANSLATOR_YIELD_CV.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        } else {
+            guard = TRANSLATOR_YIELD_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct AwaitingTranslators;
+
+impl AwaitingTranslators {
+    fn begin() -> Self {
+        WAITING_ON_TRANSLATORS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for AwaitingTranslators {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if WAITING_ON_TRANSLATORS.fetch_sub(1, SeqCst) == 1
+            && TRANSLATOR_YIELD_SLEEPERS.load(SeqCst) != 0
+        {
+            drop(TRANSLATOR_YIELD_GATE.lock().unwrap_or_else(|e| e.into_inner()));
+            TRANSLATOR_YIELD_CV.notify_all();
+        }
+    }
+}
+
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -520,6 +597,7 @@ impl Recording {
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
+        let mut _awaiting: Option<AwaitingTranslators> = None;
         loop {
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
@@ -534,6 +612,7 @@ impl Recording {
             if finished {
                 return;
             }
+            let _ = _awaiting.get_or_insert_with(AwaitingTranslators::begin);
             self.waiters.fetch_add(1, AcqRel);
             // (Timed: a chunk handed after the check is told too, but a
             // claim of ours races the thread that takes it.)
@@ -2894,5 +2973,111 @@ mod fast_path_tests {
         let (d1, p1) = super::super::take_counts();
         assert!(d1 - d0 >= 2, "draw and draw_indexed counted");
         assert!(p1 - p0 >= 1, "dispatch counted");
+    }
+}
+
+#[cfg(test)]
+mod await_yield_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    static AWAIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn wait_while_translators_awaited_returns_immediately_when_idle() {
+        let _lock = AWAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!translators_awaited());
+        let start = std::time::Instant::now();
+        wait_while_translators_awaited(std::time::Duration::from_millis(500));
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn wait_while_translators_awaited_wakes_immediately_when_last_guard_drops() {
+        let _lock = AWAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = AwaitingTranslators::begin();
+        assert!(translators_awaited());
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(guard);
+        });
+        let start = std::time::Instant::now();
+        wait_while_translators_awaited(std::time::Duration::from_millis(500));
+        let elapsed = start.elapsed();
+        releaser.join().unwrap();
+        assert!(!translators_awaited());
+        assert!(elapsed < std::time::Duration::from_millis(150), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn wait_while_translators_awaited_respects_multiple_guards_and_cap() {
+        let _lock = AWAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g1 = AwaitingTranslators::begin();
+        let g2 = AwaitingTranslators::begin();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(g1);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(g2);
+        });
+        let start = std::time::Instant::now();
+        wait_while_translators_awaited(std::time::Duration::from_millis(50));
+        let elapsed = start.elapsed();
+        assert!(translators_awaited(), "second guard must still be held after cap");
+        assert!(elapsed >= std::time::Duration::from_millis(35), "elapsed={elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_millis(250), "elapsed={elapsed:?}");
+        releaser.join().unwrap();
+        assert!(!translators_awaited());
+    }
+
+    #[test]
+    fn wait_while_translators_awaited_zero_cap_returns_immediately_when_awaited() {
+        let _lock = AWAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = AwaitingTranslators::begin();
+        assert!(translators_awaited());
+        let start = std::time::Instant::now();
+        wait_while_translators_awaited(std::time::Duration::ZERO);
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+        assert!(translators_awaited());
+    }
+
+    #[test]
+    fn wait_while_translators_awaited_max_duration_does_not_panic_and_wakes() {
+        let _lock = AWAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g = AwaitingTranslators::begin();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(g);
+        });
+        let start = std::time::Instant::now();
+        wait_while_translators_awaited(std::time::Duration::MAX);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        releaser.join().unwrap();
+        assert!(!translators_awaited());
+    }
+
+    #[test]
+    fn wait_while_translators_awaited_multi_sleeper_concurrent_wakeup() {
+        let _lock = AWAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..8 {
+            let g = AwaitingTranslators::begin();
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = barrier.clone();
+                    std::thread::spawn(move || {
+                        b.wait();
+                        wait_while_translators_awaited(std::time::Duration::from_secs(2));
+                    })
+                })
+                .collect();
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(g);
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert!(!translators_awaited());
+        }
     }
 }
