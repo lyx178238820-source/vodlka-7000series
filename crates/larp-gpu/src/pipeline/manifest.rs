@@ -161,9 +161,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_CARD_HEAP_MB",
     "LARP_RT_TRIM_LIVE",
+    "LARP_PTLAS",
+    "LARP_PTLAS_REBUILD_EVERY",
+    "LARP_RT_BROKEN_POINTS",
+    "LARP_DSTORAGE_YIELD_MS",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_OPT_RT_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

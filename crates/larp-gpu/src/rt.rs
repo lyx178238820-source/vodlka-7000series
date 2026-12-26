@@ -109,6 +109,9 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod opt;
+mod ptlas;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -198,6 +201,17 @@ struct Ready {
     #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
+    ptlas_inert_blas: Option<(ID3D12Resource, u64)>,
+}
+
+impl Ready {
+    fn ptlas_pass(&self) -> Option<(&Pass, u64)> {
+        ptlas::select_pass(
+            ptlas::enabled(),
+            self.copies.instances_ptlas.as_ref(),
+            self.ptlas_inert_blas.as_ref().map(|(_, gpu)| *gpu),
+        )
+    }
 }
 
 /// A bottom level of one triangle a tenth of a millimetre wide, and one instance of it far
@@ -230,6 +244,8 @@ struct Copies {
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+    /// [`ptlas::INSTANCES_PTLAS`], compiled only when `LARP_PTLAS=1`.
+    instances_ptlas: Option<Pass>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -368,6 +384,15 @@ fn make_ready() -> Option<Ready> {
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let stand_in = if larp_shader::emit::host_is_amd() { make_stand_in(host, &device) } else { None };
     let empty = make_empty(host, &device, stand_in.as_ref())?;
+    let ptlas_inert_blas = if ptlas::enabled() {
+        let built = ptlas::build_inert_blas(host, &device);
+        if built.is_none() {
+            tracing::warn!("host ray tracing: PTLAS inert stand-in BLAS could not be built; persistent TLAS disabled");
+        }
+        built
+    } else {
+        None
+    };
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -383,6 +408,7 @@ fn make_ready() -> Option<Ready> {
         #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
+        ptlas_inert_blas,
     })
 }
 
@@ -396,6 +422,15 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances_ptlas = if ptlas::enabled() {
+        let compiled = pass(device, "PTLAS instances with inert stand-in", ptlas::INSTANCES_PTLAS, &INSTANCES_PTLAS_ROOT);
+        if compiled.is_none() {
+            tracing::warn!("host ray tracing: PTLAS instances pass failed to compile; persistent TLAS disabled");
+        }
+        compiled
+    } else {
+        None
+    };
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
         None
@@ -416,7 +451,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, copy, instances, instances_ptlas })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -1159,6 +1194,12 @@ impl Recorded {
         self.submitted.load(Ordering::Acquire)
     }
 
+    /// A refit reads the previous build in place. A foreign recording may
+    /// be submitted later, or discarded. Without a list, require a full build.
+    fn ptlas_source_visible(&self, list: Option<u64>) -> bool {
+        list.is_some_and(|id| self.visible_to(id))
+    }
+
     /// Whether a command recorded on `list` now may see the version.
     fn visible_to(&self, list: u64) -> bool {
         let recorded = self.list.load(Ordering::Acquire);
@@ -1474,7 +1515,11 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
 
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
-    gone_in(m, at, |s| visible_bottom_key(s).is_some(), &BOTTOMS)
+    let old = gone_in(m, at, |s| visible_bottom_key(s).is_some(), &BOTTOMS);
+    if old.as_ref().is_some_and(|s| s.top) {
+        ptlas::note(at, None);
+    }
+    old
 }
 
 fn matches_build_gen(found: Option<u64>, expected_gen: u64) -> bool {
@@ -1483,7 +1528,11 @@ fn matches_build_gen(found: Option<u64>, expected_gen: u64) -> bool {
 
 /// Removes the structure mapped at `at` only if it still matches `expected_gen`.
 fn gone_if_gen(m: &mut BTreeMap<u64, Structure>, at: u64, expected_gen: u64) -> Option<Structure> {
-    gone_if_gen_in(m, at, expected_gen, |s| s.build_gen, |s| visible_bottom_key(s).is_some(), &BOTTOMS)
+    let old = gone_if_gen_in(m, at, expected_gen, |s| s.build_gen, |s| visible_bottom_key(s).is_some(), &BOTTOMS);
+    if old.as_ref().is_some_and(|s| s.top) {
+        ptlas::cancel_recording(expected_gen, at);
+    }
+    old
 }
 
 /// Byte layout of the packed GPU buffer holding a [`Live`] snapshot's `(table, offsets)`
@@ -2427,7 +2476,7 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 }
 
 enum Placement {
-    Block(ID3D12Resource, Option<Arc<Span>>),
+    Block(ID3D12Resource, Option<Arc<Span>>, u64),
     Slab,
 }
 
@@ -2456,6 +2505,9 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
+    if let Some((block, span)) = opt::kept_place(dest, need, top) {
+        return Some(Placement::Block(block, span, need));
+    }
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
@@ -2475,12 +2527,40 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some(Placement::Block(block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some(Placement::Block(block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
+}
+
+/// Top-level placement helper for `LARP_PTLAS=1`: maps the full `ALLOW_UPDATE`
+/// span when it fits inside the title's arena range so `prepare_record` never
+/// promotes a TLAS beyond its mapped sparse chunks; falls back cleanly to
+/// `base_need` when only the base build fits or `allow_need <= base_need`.
+fn placed_top_ptlas(dest: u64, base_need: u64, allow_need: u64, what: &'static str) -> Option<(Placement, u64)> {
+    if allow_need <= base_need {
+        return placed(dest, base_need, true, what).map(|p| (p, base_need));
+    }
+    if let Some((block, span)) = opt::kept_place(dest, allow_need, true) {
+        return Some((Placement::Block(block, span, allow_need), allow_need));
+    }
+    if let Some((block, range, sparse)) = range_at(dest)
+        && ptlas::select_top_placement_need(base_need, Some(allow_need), range) == Some(allow_need)
+    {
+        return match sparse {
+            None => Some((Placement::Block(block, None, range), allow_need)),
+            Some((sparse, at)) => match sparse.span(at, allow_need) {
+                Some(span) => Some((Placement::Block(block, Some(Arc::new(span)), range), allow_need)),
+                None => {
+                    map().as_mut().and_then(|m| gone(m, dest));
+                    None
+                }
+            },
+        };
+    }
+    placed(dest, base_need, true, what).map(|p| (p, base_need))
 }
 
 /// Streamed memory's range `[base, base + len)` was reserved (`crate::pager::open`): a
@@ -2778,6 +2858,7 @@ fn heap_counts() -> [u64; 7] {
 
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
+    opt::pool_asked();
     Some(made()?.copies.gpu)
 }
 
@@ -2789,6 +2870,9 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    if opt::said_here(opt::SAID_BOUND, hash) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2813,7 +2897,7 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
-    } else {
+    } else if !opt::said_here(opt::SAID_UNBUILT, hash) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2847,6 +2931,9 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
+    }
+    if let Some(v) = opt::windowed(at) {
+        return Some(v);
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
@@ -2883,12 +2970,16 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    /// Top-level `ALLOW_UPDATE` prebuild sizes cached for `LARP_PTLAS=1`.
+    ptlas_info: Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// Total destination block capacity in bytes for both sparse and whole `Block` placements.
+    dest_capacity: Option<u64>,
     /// A build's: its range of the title's scratch buffer, the host address,
     /// the bytes, and the owning card buffer ([`title_scratch`]). `None` for
     /// a rehydrate's: the title gives a rehydrate no scratch, and the layer's
@@ -2989,19 +3080,26 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             None => (job.info.ResultDataMaxSizeInBytes, "a build"),
         };
         let dest = job.dest;
-        let placement = {
+        let placed_res = {
             let _z = larp_tracy::zone!("rt built: placed", "{need} B top={}", job.top);
-            placed(dest, need, job.top, what)
+            if job.top
+                && let Some(allow_info) = job.ptlas_info
+            {
+                placed_top_ptlas(dest, need, allow_info.ResultDataMaxSizeInBytes, what)
+            } else {
+                placed(dest, need, job.top, what).map(|p| (p, need))
+            }
         };
-        let Some(placement) = placement else { return };
+        let Some((placement, mapped_need)) = placed_res else { return };
         let scratch = {
             let _z = larp_tracy::zone!("rt built: title_scratch");
             title_scratch(shadows, dest, scratches[i], &ordered_scratches)
         };
         let Some(scratch) = scratch else { return };
-        if let Placement::Block(block, span) = placement {
+        if let Placement::Block(block, span, capacity) = placement {
             job.block = Some(block);
-            job.span = span.map(|s| (s, need));
+            job.span = span.map(|s| (s, mapped_need));
+            job.dest_capacity = Some(capacity);
         }
         job.scratch = Some(scratch);
         jobs.push(job);
@@ -3449,6 +3547,9 @@ fn prepare_copied(
             updated,
         },
     );
+    if old.as_ref().is_some_and(|s| s.top) {
+        ptlas::note(dest, None);
+    }
     C[C_COPIES].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     if top {
@@ -3616,7 +3717,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let (resource, gpu, span, lease) = match placement {
-        Placement::Block(block, span) => (block, dest, span, None),
+        Placement::Block(block, span, _) => (block, dest, span, None),
         Placement::Slab => {
             let Some(lease) = Lease::take(size).map(Arc::new) else {
                 map().as_mut().and_then(|m| gone(m, dest));
@@ -3709,8 +3810,10 @@ fn job(shadows: &mut ShadowCache, dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        ptlas_info: None,
         block: None,
         span: None,
+        dest_capacity: None,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3781,25 +3884,50 @@ fn job(shadows: &mut ShadowCache, dest: u64, inputs: u64) -> Option<Job> {
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    // Keep `job.info` sized for `base_flags` (without forcing `ALLOW_UPDATE`) so
+    // `ptlas::Decision::FallbackNormalFull` always has valid non-`ALLOW_UPDATE` sizes.
+    let flags = job.flags & !0x20;
     if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
-        let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-        return;
+        let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instances);
+        if !opt::prebuild_known(&inputs, &job.geometries, &mut job.info) {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+            opt::prebuild_asked(&job.info);
+        }
+    } else {
+        let mut geometries = job.geometries.clone();
+        for g in job.transforms.iter().map(|t| t.0) {
+            geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        let inputs = host_inputs(job.top, flags, job.count, &geometries, instances);
+        if !opt::prebuild_known(&inputs, &geometries, &mut job.info) {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+            opt::prebuild_asked(&job.info);
+        }
     }
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+    if job.top && ready.ptlas_pass().is_some() {
+        let allow_inputs = host_inputs(
+            true,
+            (flags & !ptlas::PERFORM_UPDATE) | ptlas::ALLOW_UPDATE,
+            job.count,
+            &job.geometries,
+            instances,
+        );
+        let mut allow_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        if !opt::prebuild_known(&allow_inputs, &job.geometries, &mut allow_info) {
+            // SAFETY: plain top-level inputs; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&allow_inputs, &mut allow_info) };
+            opt::prebuild_asked(&allow_info);
+        }
+        job.ptlas_info = Some(allow_info);
     }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
 
 thread_local! {
@@ -3853,6 +3981,7 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let _window = opt::window(at, 24);
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
     else {
@@ -3893,6 +4022,7 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let _window = opt::window(g, 56);
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
@@ -3943,6 +4073,26 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS` (0x100),
+/// required on BLAS prebuilds and builds whenever SM 6.10 shaders read committed
+/// triangle object positions directly from the acceleration structure.
+const ALLOW_DATA_ACCESS: u32 = 0x100;
+
+fn traversal_flags_with(top: bool, flags: u32, promote_fast_trace: bool, allow_data_access: bool) -> u32 {
+    let flags = if promote_fast_trace {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    };
+    if !top && allow_data_access {
+        flags | ALLOW_DATA_ACCESS
+    } else {
+        flags
+    }
+}
+
 /// Keep the traversal preference consistent between sizing, builds and updates.
 /// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
@@ -3967,13 +4117,8 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
         Mode::TlasOnly => top,
         Mode::All => top || flags & allow_update == 0,
     };
-    if promote {
-        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
-        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
-        (flags & !fast_build) | fast_trace
-    } else {
-        flags
-    }
+    let allow_data_access = false; // SM 6.10 triangle_positions not ported; never set ALLOW_DATA_ACCESS
+    traversal_flags_with(top, flags, promote, allow_data_access)
 }
 
 /// Defer BLAS-only RT builds and copies onto thin command lists and coalesce
@@ -4056,6 +4201,7 @@ fn host_inputs(
         Some(s) if top && count == 0 => (1, s.instance),
         _ => (count, instances),
     };
+    let flags = if top { flags & !ALLOW_COMPACTION } else { flags };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -4112,10 +4258,18 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = if h.top && ready.ptlas_pass().is_some() {
+            h.flags | ptlas::ALLOW_UPDATE
+        } else {
+            h.flags
+        };
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        if !opt::prebuild_known(&inputs, &geometries, &mut info) {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            opt::prebuild_asked(&info);
+        }
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -4516,6 +4670,11 @@ impl Drop for PreparedRecord {
                 crate::host::retire(s);
             }
         }
+        for b in &self.builds {
+            if b.top && !b.recorded.is_recorded() {
+                ptlas::cancel_recording(b.build_gen, b.dest);
+            }
+        }
     }
 }
 
@@ -4584,7 +4743,7 @@ fn prepare_record(
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
     let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+        let compactable = jobs.iter().filter(|j| !j.top && j.flags & ALLOW_COMPACTION != 0).count() as u64;
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
@@ -4609,9 +4768,10 @@ fn prepare_record(
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
-            // buffer and address, its range of a slab, and the flags + geometry signature it was
-            // built with): drop the guard only before `Lease::take`.
-            let mapped = map_guard.get_or_insert_with(map).as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+            // buffer and address, its range of a slab, the flags + geometry signature it was
+            // built with, and build visibility). Keep the guard until `Lease::take`.
+            let current = map_guard.get_or_insert_with(map).as_ref().and_then(|m| m.get(&job.dest));
+            let mapped = current.map(|s| {
                 (
                     s.top,
                     s.updatable,
@@ -4625,9 +4785,69 @@ fn prepare_record(
                 )
             });
             let mut flags = job.flags;
+            let mut info = job.info;
+            let mut ptlas_decision: Option<(ptlas::Decision, u64)> = None;
+            if job.top && ready.ptlas_pass().is_some() {
+                let ptlas_prev = ptlas::get(job.dest);
+                let resident = current.map(|s| ptlas::Resident {
+                    top: s.top,
+                    updatable: s.updatable,
+                    gpu: s.gpu,
+                    ready: s.recorded.ptlas_source_visible(sync_list.map(|l| l.id())),
+                });
+                let allow_info = match job.ptlas_info {
+                    Some(cached) => cached,
+                    None => {
+                        let allow_inputs = host_inputs(
+                            true,
+                            (flags & !ptlas::PERFORM_UPDATE) | ptlas::ALLOW_UPDATE,
+                            job.count,
+                            &job.geometries,
+                            if job.count > 0 { ready.empty_gpu } else { 0 },
+                        );
+                        let mut allow_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                        if !opt::prebuild_known(&allow_inputs, &job.geometries, &mut allow_info) {
+                            // SAFETY: plain top-level inputs; D3D12 reads no address.
+                            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&allow_inputs, &mut allow_info) };
+                            opt::prebuild_asked(&allow_info);
+                        }
+                        allow_info
+                    }
+                };
+                let budget = ptlas::SizeBudget {
+                    dest_size: ptlas::effective_dest_size(job.dest_capacity, job.span.as_ref().map(|s| s.1)),
+                    scratch_size: job.scratch.as_ref().map(|s| s.1),
+                    result_bytes: allow_info.ResultDataMaxSizeInBytes,
+                    build_scratch_bytes: allow_info.ScratchDataSizeInBytes,
+                    update_scratch_bytes: allow_info.UpdateScratchDataSizeInBytes,
+                };
+                let decision = ptlas::decide(
+                    ptlas_prev,
+                    resident,
+                    job.count,
+                    flags,
+                    budget,
+                    ptlas::rebuild_every(),
+                );
+                match decision {
+                    ptlas::Decision::PerformUpdate { .. } => {
+                        flags |= ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE;
+                        info = allow_info;
+                    }
+                    ptlas::Decision::FullAllowUpdate(_) => {
+                        flags = (flags & !ptlas::PERFORM_UPDATE) | ptlas::ALLOW_UPDATE;
+                        info = allow_info;
+                    }
+                    ptlas::Decision::FallbackNormalFull => {
+                        flags &= !(ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE);
+                    }
+                }
+                ptlas_decision = Some((decision, allow_info.ResultDataMaxSizeInBytes));
+            }
             let geom_sig = geom_signature(job.top, job.count, &job.geometries, &job.transforms);
             let update = flags & 0x20 != 0;
             if update
+                && ptlas_decision.is_none()
                 && !mapped
                     .as_ref()
                     .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
@@ -4636,18 +4856,8 @@ fn prepare_record(
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating && larp_shader::emit::host_nvidia() {
-                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
-                // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
-                // updates, as D3D12 asks: on an RX 7800 XT, updates that gave the flag up had
-                // every compacting copy of an updated structure made a full-size clone, refused
-                // as larger than the title's range, and rays missed those structures
-                // (iceboerg00/larp-amd 5414ec2, `updates_drop_compaction`).
-                flags &= !ALLOW_COMPACTION;
-            }
+            flags = ptlas::strip_update_compaction(job.top, updating, larp_shader::emit::host_nvidia(), flags);
             let instance_descs = inst.map_or(0, |t| t.0);
-            let info = job.info;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -4697,10 +4907,10 @@ fn prepare_record(
             // ([`built`]): an update the structure there no longer takes is a full build here,
             // larger than the standing structure the span covers, and is refused as a structure
             // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            if let Some(limit) = ptlas::effective_dest_size(job.dest_capacity, job.span.as_ref().map(|s| s.1)) {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+                if writes > limit {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     if let Some(old) = gone(m, job.dest) {
                         olds.push(old);
@@ -4741,6 +4951,7 @@ fn prepare_record(
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
+                let triangles = opt::copied_triangles(triangles);
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
@@ -4806,6 +5017,27 @@ fn prepare_record(
                 None => Recorded::pending(),
             };
             let build_gen = BUILD_GEN.fetch_add(1, Ordering::Relaxed);
+            if let Some((decision, _)) = ptlas_decision {
+                ptlas::record_decision(decision);
+                let next_slot = match decision {
+                    ptlas::Decision::PerformUpdate { next_updates } => Some(ptlas::Slot {
+                        num_descs: job.count,
+                        base_flags: flags & !ptlas::PERFORM_UPDATE,
+                        gpu,
+                        updates_since_rebuild: next_updates,
+                        record_id: build_gen,
+                    }),
+                    ptlas::Decision::FullAllowUpdate(_) => Some(ptlas::Slot {
+                        num_descs: job.count,
+                        base_flags: flags & !ptlas::PERFORM_UPDATE,
+                        gpu,
+                        updates_since_rebuild: 0,
+                        record_id: build_gen,
+                    }),
+                    ptlas::Decision::FallbackNormalFull => None,
+                };
+                ptlas::note(job.dest, next_slot);
+            }
             if let Some(old) = put(
                 m,
                 job.dest,
@@ -4833,6 +5065,9 @@ fn prepare_record(
                     updated,
                 },
             ) {
+                if ptlas_decision.is_none() && old.top {
+                    ptlas::note(job.dest, None);
+                }
                 olds.push(old);
             }
             builds.push(PreparedBuild {
@@ -5130,7 +5365,7 @@ fn record_prepared_chunk_on(
                                 if !skipped[r][k] {
                                     // SAFETY: an open list, live buffers (the copy is held by the list).
                                     unsafe {
-                                        let constants = [vertices, stride, bias as u32, 0];
+                                        let constants = [vertices, stride, bias as u32, u32::from(rt_broken_points())];
                                         l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                                         l.list.SetComputeRootShaderResourceView(1, source);
                                         l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -5186,8 +5421,12 @@ fn record_prepared_chunk_on(
                 continue;
             };
             let (first, synchronize) = instances_prepared.push(inst.array.at, passes);
+            let ptlas_dispatch = ready.ptlas_pass();
             if first {
-                ready.copies.instances.bind(l);
+                match ptlas_dispatch {
+                    Some((ptlas_pass, _)) => ptlas_pass.bind(l),
+                    None => ready.copies.instances.bind(l),
+                }
                 l.keep(&ready.counts);
             }
             l.hold(Box::new(inst.array.clone()));
@@ -5196,7 +5435,10 @@ fn record_prepared_chunk_on(
             let array_gpu = ready.copies.gpu + inst.array.at;
             // SAFETY: an open list, live buffers.
             unsafe {
-                let stand_in = ready.stand_in.as_ref().map_or(0, |s| s.level);
+                let stand_in = match ptlas_dispatch {
+                    Some((_, inert_gpu)) => inert_gpu,
+                    None => ready.stand_in.as_ref().map_or(0, |s| s.level),
+                };
                 let constants = [inst.count, inst.live.entries, inst.bias, 0, stand_in as u32, (stand_in >> 32) as u32];
                 l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootShaderResourceView(1, inst.source - u64::from(inst.bias));
@@ -6545,6 +6787,7 @@ const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 6, srvs: 3, uavs: 3 };
+const INSTANCES_PTLAS_ROOT: RootShape = RootShape { constants: ptlas::INSTANCES_PTLAS_CONSTANTS, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -6689,8 +6932,46 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+/// Whether unloaded packed shapes (`POSITIONS`) clamp invalid/huge vertices to a finite
+/// degenerate point `[0, 0, 0]` instead of quiet NaN (`LARP_RT_BROKEN_POINTS`, default ON
+/// on AMD cards so BVH refits never ingest NaN bounds).
+fn rt_broken_points_for(asked: Option<bool>, amd: bool) -> bool {
+    asked.unwrap_or(amd)
+}
+
+fn parse_rt_broken_points(raw: Option<&str>, amd: bool) -> bool {
+    let asked = raw.and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    });
+    rt_broken_points_for(asked, amd)
+}
+
+fn rt_broken_points() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_RT_BROKEN_POINTS").ok();
+        let has_override = raw.as_deref().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no" | "1" | "on" | "true" | "yes"
+            )
+        });
+        let on = parse_rt_broken_points(raw.as_deref(), larp_shader::emit::host_is_amd());
+        if on || has_override {
+            tracing::info!(
+                on,
+                auto = !has_override,
+                "host ray tracing: invalid quantised vertices clamped to finite origin (LARP_RT_BROKEN_POINTS)"
+            );
+        }
+        on
+    })
+}
+
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint broken_mode; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -6706,9 +6987,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
     uint3 m = u & 0x7FFFFFFFu;
-    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to finite origin when broken_mode != 0
+    // (keeps triangles active without NaN bounds for BVH refits), else quiet NaN.
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        u = (broken_mode != 0u)
+            ? uint3(0u, 0u, 0u)
+            : uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
     outb.Store3(12u * v, u);
 }
@@ -7718,6 +8002,21 @@ pub(crate) fn report(frames: f64) {
             per(C_TRANSFORMS) * 48.0 / 1024.0,
         );
     }
+    {
+        let [answered, missed, evicted] = opt::memo_counts();
+        let pt = ptlas::snapshot_counters();
+        tracing::debug!(
+            answered,
+            missed,
+            evicted,
+            ptlas_updates = pt.ptlas_updates,
+            ptlas_full = pt.ptlas_full_rebuilds,
+            ptlas_fallbacks = pt.ptlas_size_fallbacks,
+            ptlas_cadence = pt.ptlas_cadence_refreshes,
+            ptlas_count_changes = pt.ptlas_count_change_rebuilds,
+            "  host ray tracing, prebuild memo and persistent TLAS counters"
+        );
+    }
     let [host_slots, empty_slots, retired, run, unready, dispatches, none_shown] = heap_counts();
     tracing::debug!(
         "  host ray tracing: structures in view-heap slots (since the start): slots showing a host top level \
@@ -8302,18 +8601,48 @@ mod meshlet_bounds_tests {
             ok_pos,
             vec![1.5f32.to_bits(), 2.5f32.to_bits(), 3.5f32.to_bits()]
         );
+        let ok_pos_finite = to_u32s(run_pass(
+            &positions,
+            &build_pos([1.0, 2.0, 3.0], [0.5, 0.5, 0.5]),
+            &[1, 8, 0, 1],
+            12,
+        ));
+        assert_eq!(ok_pos_finite, ok_pos);
         for bad_offset in [
             [f32::NAN, 0.0, 0.0],
             [0.0, f32::INFINITY, 0.0],
             [0.0, 0.0, -2.0e10],
         ] {
-            let out = to_u32s(run_pass(
+            let out_nan = to_u32s(run_pass(
                 &positions,
                 &build_pos(bad_offset, [1.0, 1.0, 1.0]),
                 &[1, 8, 0, 0],
                 12,
             ));
-            assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
+            assert_eq!(out_nan, vec![0x7FC0_0000; 3], "broken_mode=0 failed to sanitize {bad_offset:?}");
+            let out_zero = to_u32s(run_pass(
+                &positions,
+                &build_pos(bad_offset, [1.0, 1.0, 1.0]),
+                &[1, 8, 0, 1],
+                12,
+            ));
+            assert_eq!(out_zero, vec![0; 3], "broken_mode=1 failed to clamp {bad_offset:?}");
+        }
+    }
+
+    #[test]
+    fn rt_broken_points_parses_env_and_defaults_by_vendor() {
+        for raw in [None, Some(""), Some("bogus")] {
+            assert!(super::parse_rt_broken_points(raw, true), "{raw:?} amd");
+            assert!(!super::parse_rt_broken_points(raw, false), "{raw:?} non-amd");
+        }
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!super::parse_rt_broken_points(Some(off), true), "{off}");
+            assert!(!super::parse_rt_broken_points(Some(off), false), "{off}");
+        }
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(super::parse_rt_broken_points(Some(on), true), "{on}");
+            assert!(super::parse_rt_broken_points(Some(on), false), "{on}");
         }
     }
 }
@@ -8829,5 +9158,32 @@ mod triangles_shader_tests {
         assert!(can_reuse_slab_in_place(true, false, false, 4096, 2048));
         assert!(!can_reuse_slab_in_place(true, true, false, 4096, 2048));
         assert!(!can_reuse_slab_in_place(true, true, true, 4096, 2048));
+    }
+
+    #[test]
+    fn traversal_flags_sets_allow_data_access_on_all_blas_under_sm_6_10_only() {
+        const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+        assert_eq!(traversal_flags_with(false, FAST_BUILD, false, false) & ALLOW_DATA_ACCESS, 0);
+        assert_eq!(traversal_flags_with(false, ALLOW_UPDATE, true, false) & ALLOW_DATA_ACCESS, 0);
+        assert_eq!(traversal_flags_with(true, FAST_TRACE, true, false) & ALLOW_DATA_ACCESS, 0);
+        assert_eq!(traversal_flags_with(false, FAST_BUILD, true, true), FAST_TRACE | ALLOW_DATA_ACCESS);
+        assert_eq!(
+            traversal_flags_with(false, ALLOW_COMPACTION, true, true),
+            ALLOW_COMPACTION | FAST_TRACE | ALLOW_DATA_ACCESS
+        );
+        assert_eq!(
+            traversal_flags_with(false, ALLOW_UPDATE | FAST_BUILD, false, true),
+            ALLOW_UPDATE | FAST_BUILD | ALLOW_DATA_ACCESS
+        );
+        assert_eq!(
+            traversal_flags_with(false, ALLOW_UPDATE | PERFORM_UPDATE | FAST_BUILD, false, true),
+            ALLOW_UPDATE | PERFORM_UPDATE | FAST_BUILD | ALLOW_DATA_ACCESS
+        );
+        assert_eq!(traversal_flags_with(true, FAST_BUILD, true, true) & ALLOW_DATA_ACCESS, 0);
     }
 }

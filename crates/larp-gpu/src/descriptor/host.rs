@@ -89,7 +89,7 @@ pub(crate) struct HostHeap {
     buffers: Mutex<std::collections::BTreeSet<u32>>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<crate::host::FastSet<u32>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -1522,17 +1522,26 @@ impl HostHeap {
         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            buffers.insert(index);
-            true
+        let already_buffer = stride.is_some()
+            && self.mirror.as_ref().is_some_and(|m| m.is_buffer(index));
+        if !already_buffer {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let was = if stride.is_some() {
+                buffers.insert(index);
+                true
+            } else {
+                buffers.remove(&index)
+            };
+            if let Some(mirror) = &self.mirror {
+                mirror.set_buffer(index, stride.is_some());
+            }
+            if was {
+                self.changed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index);
+            }
         } else {
-            buffers.remove(&index)
-        };
-        if let Some(mirror) = &self.mirror {
-            mirror.set_buffer(index, stride.is_some());
-        }
-        if was {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4292,6 +4301,19 @@ mod tests {
         assert_eq!(bits[1].load(Relaxed), 1);
         assert_eq!(*kept[65].lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    #[test]
+    fn buffer_changes_fastset_dedups_and_drains() {
+        let mut changed = crate::host::FastSet::<u32>::default();
+        changed.insert(17);
+        changed.insert(42);
+        changed.insert(17);
+        let drained: Vec<u32> = std::mem::take(&mut changed).into_iter().collect();
+        let mut sorted = drained;
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![17, 42]);
+        assert!(changed.is_empty());
     }
 
     #[test]
