@@ -752,6 +752,11 @@ pub(super) fn format_deadlock_snapshot(s: &DeadlockSnapshot) -> String {
 }
 
 /// 采集当前全部宿主队列 Fence 与队头 Flight 的非阻塞快照（绝不持有或死等提交锁）。
+fn should_drain_present(cooldown: u8, slow_mask: u8, prev_draws: u64, cur_draws: u64) -> bool {
+    let menu_exit_spike = prev_draws < 2500 && cur_draws >= 4500;
+    menu_exit_spike || (cooldown == 0 && slow_mask.count_ones() >= 3)
+}
+
 pub(super) fn deadlock_snapshot(queue: usize, target: u64, done: u64) -> String {
     let Some(h) = host() else {
         return format!("queues[q={queue} target={target} done={done}] host=none");
@@ -15884,13 +15889,18 @@ impl Host {
             });
             static ADAPT_COOLDOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
             static PREV_FLOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static ADAPT_DRAWN_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static PREV_FRAME_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let prev_flown = PREV_FLOWN.swap(flown, Ordering::Relaxed);
             let cooldown = ADAPT_COOLDOWN.load(Ordering::Relaxed);
             if cooldown > 0 {
                 ADAPT_COOLDOWN.store(cooldown - 1, Ordering::Relaxed);
             }
             let slow_mask = PRESENT_SLOW_MASK.load(Ordering::Relaxed);
-            if adapt_on && cooldown == 0 && prev_flown != 0 && slow_mask.count_ones() >= 3 {
+            let drawn_now = crate::draw::drawn();
+            let cur_draws = drawn_now.saturating_sub(ADAPT_DRAWN_TOTAL.swap(drawn_now, Ordering::Relaxed));
+            let prev_draws = PREV_FRAME_DRAWS.swap(cur_draws, Ordering::Relaxed);
+            if adapt_on && prev_flown != 0 && should_drain_present(cooldown, slow_mask, prev_draws, cur_draws) {
                 let wait_t0 = std::time::Instant::now();
                 let deadline = wait_t0 + std::time::Duration::from_millis(20);
                 let mut line_guard = line();
@@ -18513,6 +18523,15 @@ mod mips_sync_tests {
             true,
             D3D12_RESOURCE_STATE_COPY_DEST
         )));
+    }
+
+    #[test]
+    fn should_drain_present_triggers_on_menu_exit_and_slow_mask() {
+        assert!(super::should_drain_present(0, 0, 1595, 7049));
+        assert!(super::should_drain_present(10, 0, 1595, 7049));
+        assert!(!super::should_drain_present(0, 0, 5000, 7049));
+        assert!(super::should_drain_present(0, 0b111, 5000, 5200));
+        assert!(!super::should_drain_present(5, 0b111, 5000, 5200));
     }
 
     #[test]
