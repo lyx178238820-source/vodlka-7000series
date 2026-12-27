@@ -14,12 +14,12 @@
 //! (the piece is the texture's private data).
 //!
 //! Whether a heap may be made for a texture is the budget's word
-//! (`crate::cardmem::may_grow`): while the card's use with one more heap is
-//! at or under the target, it may; from there a texture takes free space of
-//! the heaps there are, which `crate::mips` holds free by dropping kept
-//! textures. A texture that finds no room there has a heap made all the
-//! same, counted: it is one the title shows. A texture larger than a heap
-//! has a heap of its own, counted.
+//! (`crate::cardmem::grow_room`): while the chosen pool's heap size fits
+//! inside the remaining headroom under the target, it may; from there a
+//! texture takes free space of the heaps there are, which `crate::mips` holds
+//! free by dropping kept textures. A texture that finds no room there has a
+//! heap made all the same, counted: it is one the title shows. A texture
+//! larger than a heap has a heap of its own, counted.
 //!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
@@ -49,7 +49,8 @@ unsafe extern "C" {
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        grow: i32,
+        grow_room: u64,
+        fast_only: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -108,7 +109,10 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+        Some(f)
+            if f.budget >= crate::cardmem::SHARE_UNDER
+                && f.target().saturating_sub(f.used) >= 4 << 30 =>
+        {
             BLOCK_STREAMING
         }
         Some(_) => BLOCK_COMPACT,
@@ -183,8 +187,8 @@ fn parse_fast_place(raw: Option<&str>) -> bool {
 }
 
 /// Whether `texture` first tries placing inside existing D3D12MA blocks
-/// (`grow = 2`) without touching `cardmem::may_grow` (`LARP_TEXHEAP_FAST_PLACE`,
-/// default off; `1`/`on`/`true`/`yes` enables, otherwise `may_grow` is called first).
+/// (`fast_only = 1`) without touching `cardmem::grow_room` (`LARP_TEXHEAP_FAST_PLACE`,
+/// default off; `1`/`on`/`true`/`yes` enables, otherwise `grow_room` is called first).
 fn fast_place_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_fast_place(std::env::var("LARP_TEXHEAP_FAST_PLACE").ok().as_deref()))
@@ -217,10 +221,13 @@ pub(crate) fn texture(
     state: D3D12_RESOURCE_STATES,
 ) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
+    if desc.is_null() {
+        return None;
+    }
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    // Fast path (`grow = 2`): try placing in existing pool blocks without
-    // touching `cardmem::may_grow` / `D3D12MA::GetBudget` locks.
+    // Fast path (`fast_only = 1`): try placing in existing pool blocks without
+    // touching `cardmem::grow_room` / `D3D12MA::GetBudget` locks.
     let mut made = if fast_place_enabled() {
         // SAFETY: the allocator and the device are live; `desc` is a whole
         // description the caller holds; the out pointers are ours.
@@ -230,7 +237,8 @@ pub(crate) fn texture(
                 host.device.as_raw(),
                 desc,
                 state.0,
-                2,
+                0,
+                1,
                 &mut texture,
                 &mut bytes,
                 &mut how,
@@ -238,7 +246,7 @@ pub(crate) fn texture(
             )
         }
     } else {
-        let grow = crate::cardmem::may_grow(allocator.block);
+        let grow_room = crate::cardmem::grow_room();
         // SAFETY: as above.
         unsafe {
             larp_d3d12ma_texture(
@@ -246,7 +254,8 @@ pub(crate) fn texture(
                 host.device.as_raw(),
                 desc,
                 state.0,
-                grow.into(),
+                grow_room,
+                0,
                 &mut texture,
                 &mut bytes,
                 &mut how,
@@ -255,7 +264,7 @@ pub(crate) fn texture(
         }
     };
     if fast_place_enabled() && (made.is_err() || texture.is_null()) {
-        let grow = crate::cardmem::may_grow(allocator.block);
+        let grow_room = crate::cardmem::grow_room();
         // SAFETY: as above; retry with full growth policy (including 4K/64K fallback).
         made = unsafe {
             larp_d3d12ma_texture(
@@ -263,7 +272,8 @@ pub(crate) fn texture(
                 host.device.as_raw(),
                 desc,
                 state.0,
-                grow.into(),
+                grow_room,
+                0,
                 &mut texture,
                 &mut bytes,
                 &mut how,
@@ -524,7 +534,7 @@ mod tests {
             };
             let place = |texture: &mut *mut c_void| {
                 let (mut bytes, mut how, mut saved) = (0, 0, 0);
-                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, texture, &mut bytes, &mut how, &mut saved)
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, u64::MAX, 0, texture, &mut bytes, &mut how, &mut saved)
             };
             let taken = || {
                 let (mut all, mut taken) = (0, 0);
@@ -560,13 +570,20 @@ mod tests {
 
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 << 30 });
         let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        let eight_gb = card(7 << 30, 1 << 30);
+        let under_ten_gb = card(9 << 30, 1 << 30);
+        let roomy = card(crate::cardmem::SHARE_UNDER, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, eight_gb), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, under_ten_gb), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
+        assert_eq!(
+            select_block_size(None, card(crate::cardmem::SHARE_UNDER, 7 << 30)),
+            BLOCK_COMPACT
+        );
         assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);

@@ -1527,6 +1527,7 @@ fn elastic_arm(arena: u64) {
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target, of it
 /// `room` free in the texture heaps for the pool's next textures.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -1539,10 +1540,31 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
+    elastic_next_with_pressure(budget, base, most, used, refused, calm, card, room, target, 0)
+}
+
+fn next_elastic_calm(prev: u64, refused: u64, pressure: u32) -> u64 {
+    if refused > 0 || pressure > 0 { 0 } else { prev.saturating_add(1) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elastic_next_with_pressure(
+    budget: u64,
+    base: u64,
+    most: u64,
+    used: u64,
+    refused: u64,
+    calm: u64,
+    card: u64,
+    room: u64,
+    target: u64,
+    pressure: u32,
+) -> u64 {
     if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
         return (budget + ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    let calm_shrink = calm >= ELASTIC_CALM && pressure == 0;
+    if budget > base && refused == 0 && (calm_shrink || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -1560,14 +1582,23 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
     }
     let total = REFUSED_FOR_BUDGET.load(Relaxed);
     let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
-    let calm = if refused > 0 {
-        ELASTIC_CALM_FRAMES.store(0, Relaxed);
-        0
-    } else {
-        ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
-    };
+    let pressure = crate::cardmem::pressure_level();
+    let prev = ELASTIC_CALM_FRAMES.load(Relaxed);
+    let calm = next_elastic_calm(prev, refused, pressure);
+    ELASTIC_CALM_FRAMES.store(calm, Relaxed);
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
+    let next = elastic_next_with_pressure(
+        budget,
+        base,
+        ELASTIC_MOST.load(Relaxed),
+        used,
+        refused,
+        calm,
+        card,
+        room,
+        target,
+        pressure,
+    );
     if next == budget {
         return None;
     }
@@ -1719,6 +1750,36 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
+    }
+
+    #[test]
+    fn elastic_budget_holds_while_pressure_is_recovering_under_target() {
+        const MB: u64 = 1 << 20;
+        let (base, most, raised) = (2400 * MB, 3968 * MB, 3000 * MB);
+        let target = 4899 * MB;
+        assert_eq!(
+            elastic_next_with_pressure(raised, base, most, 2500 * MB, 0, ELASTIC_CALM, 4000 * MB, 0, target, 1),
+            raised,
+            "hold calm shrink while streaming pressure is still recovering under target"
+        );
+        assert_eq!(
+            elastic_next_with_pressure(raised, base, most, 2500 * MB, 0, 1, target + MB, 0, target, 1),
+            raised - ELASTIC_STEP,
+            "still shrink immediately when the card exceeds its target"
+        );
+        assert_eq!(
+            elastic_next_with_pressure(raised, base, most, 2500 * MB, 0, ELASTIC_CALM, 4000 * MB, 0, target, 0),
+            raised - ELASTIC_STEP,
+            "resume calm shrink once pressure returns to 0"
+        );
+    }
+
+    #[test]
+    fn elastic_calm_resets_while_pressure_is_nonzero() {
+        assert_eq!(next_elastic_calm(ELASTIC_CALM, 0, 1), 0);
+        assert_eq!(next_elastic_calm(10, 1, 0), 0);
+        assert_eq!(next_elastic_calm(0, 0, 0), 1);
+        assert_eq!(next_elastic_calm(ELASTIC_CALM - 1, 0, 0), ELASTIC_CALM);
     }
 
     #[test]
