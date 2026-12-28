@@ -260,3 +260,17 @@
   2. **`CREATE_NOT_ZEROED` 在 `heaps.rs` 高频循环池堆上未见正收益**：在 `VRS=0` 对照组中，`NZ=1`（`r63` `30.96 fps`）反而略低于 `NZ=0`（`r65` `32.25 fps`），因此代码中保留 `LARP_CREATE_NOT_ZEROED` 开关与清零回退能力，但在 `launcher-config.json` 中显式设为 `"0"` 关闭以规避潜在开销。
   3. **已在 `D:\GTA6-PC\vodka-rdna\launcher-config.json` 的 `launch.customEnv` 中持久化**：
      `"LARP_VRS": "1"`、`"LARP_CREATE_NOT_ZEROED": "0"`（用户游戏即时生效，无需重编译二进制）。
+
+### 5. 前台实机翻车修正：VRS 引发 XeFG 4x 帧节奏抖动与 1% Low 掉到 ~10 帧（2026-12-28 23:45 最终修正）
+- **前台实机症状**：在 `launcher-config.json` 开启 `LARP_VRS=1` 且 `settings.ini` 为 `vrs_enabled=on`（游戏原生默认 `off`）后，用户前台跑 50 秒（`L#5`，23:37–23:38）1% Low 掉到约 `10 fps`。
+- **`launcher.log` 实锤证据（对比此前 13:03 同量级 ~8,080 draws 的顺滑局 `L#3`）**：
+  - 帧间时间变化的 **95 分位抖动（`change from one to the next: 95th percentile`）从 `L#3` 的 `6.7 ms` 暴涨到 `11.1 ms`（+66%）**，密集段（9,000–10,854 draws）尖峰达到 `20.1–20.4 ms`。
+  - `99th` 帧间隔达到 **`59.8–64.9 ms`**（`longest` 达 `75.0 ms`，等效瞬时 `15.4 fps`），且 `present_ms` 出现 `69–88 ms` 阻塞，叠加 `sl.dlss_g`（`dlssg-to-xefg` 4x）在帧间隔超 100 ms 时的 `reset frame timer` 警告，XeFG 插帧节奏失步导致 1% Low 崩盘。
+  - 隐藏桌面 `r65`（VRS=0）与 `r66`（VRS=1）同样印证了 VRS 的 P99 尾巴更长：`worst_p99` 从 `42.6 ms` 涨到 `65.7 ms`、卡顿次数从 `2` 变 `3`。
+- **修复动作（最终生效配置）**：
+  1. `launcher-config.json` -> `launch.customEnv`：`"LARP_VRS": "0"`、`"LARP_CREATE_NOT_ZEROED": "0"`（VRS 与 NZ 代码保留，但生产默认和实机配置一律关闭）。
+  2. `D:\GTA6-PC\larp-amd\data\7952987A\settings.ini`：`vrs_enabled = off`（恢复游戏原生 `off`，不再生成 VRS 状态调用）。
+- **修复后隐藏桌面验证（`r67_vrs_fully_off`）**：
+  - 日志确认 0 条 `VRS:` 转发，稳态段帧时中位数恢复至 **`27.3–29.5 ms`**（相比 VRS 开启时的 `30–32 ms` 明显下降），多数窗口 `P99` 回到 **`39.6–40.7 ms`**。
+  - 脚本里显示的 16 样本 `avg_p99=48.0 ms` 仍是因为检测器在进世界后第 8–11 秒（`draws` 突增到 9,895 的首次世界流式加载点）捕获了 3 次一次性构建尖峰（`thin_wait_ms=304 ms` + `present_ms=123.6 ms`，`present_ms` 是游戏首次进街区 `Present` 阻塞而非层内 D3D12 错误）；10 秒后完全平稳。
+  - 顺带记录：若前台已打开启动器窗口 `VODKA-RDNA`（`vodka-launcher`），脚本的 `DEFAULT_DESKTOP_LEAK_CHECK` 正则匹配 `vodka` 会将其误计为 `windows=1`；游戏进程退出后 Default 桌面实际残留窗口为 0。
