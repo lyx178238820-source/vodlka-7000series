@@ -684,15 +684,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment =
             there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
-        let desc = D3D12_HEAP_DESC {
+        let nz = crate::host::not_zeroed_heap_flag();
+        let mut desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
+            Flags: flags[n] | nz,
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        let mut made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        if made.is_err() && nz != D3D12_HEAP_FLAG_NONE {
+            desc.Flags = flags[n];
+            // SAFETY: retry without CREATE_NOT_ZEROED.
+            made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        }
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),

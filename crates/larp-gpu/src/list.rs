@@ -2183,14 +2183,39 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth order and shading rate hints): any arguments,
-/// nothing returned.
+/// the pipeline; depth order): any arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
+
+/// Defensive decode of `RSSetShadingRate`'s optional `combiners` pointer
+/// from the Xbox command list's slot 124: never dereferences null, a small
+/// integer in the pointer slot, or a misaligned value.
+pub(crate) fn decode_shading_rate_combiners(
+    base_rate: u32,
+    combiners: *const [u32; 2],
+) -> Option<[u32; 2]> {
+    if combiners.is_null() {
+        return None;
+    }
+    let raw = combiners as usize;
+    if raw < 0x1_0000 || !raw.is_multiple_of(4) || !matches!(base_rate, 0 | 1 | 4 | 5 | 6 | 9 | 10) {
+        static BAD: std::sync::Once = std::sync::Once::new();
+        BAD.call_once(|| {
+            tracing::warn!(
+                base_rate,
+                combiners_raw = raw,
+                "VRS: non-pointer combiners arg on slot 124, ignoring combiners"
+            );
+        });
+        return None;
+    }
+    // SAFETY: validated non-null, aligned readable userspace pointer above.
+    unsafe { Some(*combiners) }
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, decode_shading_rate_combiners, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2230,6 +2255,17 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base_rate: u32,
+        combiners: *const [u32; 2],
+    ) {
+        if !crate::host::vrs_enabled() {
+            return;
+        }
+        let comb = decode_shading_rate_combiners(base_rate, combiners);
+        with_state(this, |list, s| s.set_shading_rate(list, base_rate, comb));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
@@ -3052,7 +3088,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),        // 0x3e0 shading rate (RSSetShadingRate)
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.

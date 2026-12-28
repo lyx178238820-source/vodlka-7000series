@@ -461,6 +461,8 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    host_vrs_dirty: bool,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2826,6 +2828,8 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            shading_rate,
+            host_vrs_dirty,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2902,6 +2906,8 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *shading_rate = None;
+        *host_vrs_dirty = false;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -3482,6 +3488,31 @@ impl State {
         }
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, rate: u32, combiners: Option<[u32; 2]>) {
+        if !crate::host::vrs_enabled() {
+            return;
+        }
+        let next = (rate, combiners);
+        if !self.pending_replay && is_default_shading_rate(rate, combiners) {
+            let emit = self.host_vrs_dirty && self.shading_rate != Some(next);
+            self.shading_rate = Some(next);
+            if emit {
+                crate::draw::shading_rate(list, rate, combiners);
+            }
+            return;
+        }
+        if !self.pending_replay && self.shading_rate == Some(next) {
+            return;
+        }
+        self.shading_rate = Some(next);
+        if !self.pending_replay {
+            if !is_default_shading_rate(rate, combiners) {
+                self.host_vrs_dirty = true;
+            }
+            crate::draw::shading_rate(list, rate, combiners);
+        }
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -3524,6 +3555,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
+        self.host_vrs_dirty = false;
         self.pending_replay = true;
         self.dirty_targets |= dirty_targets;
     }
@@ -3560,6 +3592,12 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.shading_rate {
+            if !is_default_shading_rate(rate, combiners) {
+                crate::draw::shading_rate(list, rate, combiners);
+                self.host_vrs_dirty = true;
+            }
         }
     }
 
@@ -8879,6 +8917,91 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+fn is_default_shading_rate(rate: u32, combiners: Option<[u32; 2]>) -> bool {
+    rate == 0 && matches!(combiners, None | Some([0, 0]))
+}
+
+/// Validates the title's shading rate and combiners against the host GPU's
+/// D3D12 VRS tier (`D3D12_SHADING_RATE` enum values 0/1/4/5/6/9/10, combiners
+/// 0..=4). Tier 1 ignores combiners and clamps coarse >2x2 rates to 2x2.
+pub(crate) fn sanitize_shading_rate(
+    tier: D3D12_VARIABLE_SHADING_RATE_TIER,
+    additional: bool,
+    rate: u32,
+    combiners: Option<[u32; 2]>,
+) -> Option<(D3D12_SHADING_RATE, Option<[D3D12_SHADING_RATE_COMBINER; 2]>)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_SHADING_RATE_COMBINER, D3D12_SHADING_RATE_COMBINER_MAX,
+        D3D12_SHADING_RATE_COMBINER_MIN, D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+        D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_SUM,
+    };
+    if tier == windows::Win32::Graphics::Direct3D12::D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED {
+        return None;
+    }
+    let sr = match rate {
+        0 => D3D12_SHADING_RATE(0),
+        1 => D3D12_SHADING_RATE(1),
+        4 => D3D12_SHADING_RATE(4),
+        5 => D3D12_SHADING_RATE(5),
+        6 | 9 | 10 if additional => D3D12_SHADING_RATE(rate as i32),
+        6 | 9 | 10 => D3D12_SHADING_RATE(5),
+        _ => return None,
+    };
+    let comb = if tier.0 < windows::Win32::Graphics::Direct3D12::D3D12_VARIABLE_SHADING_RATE_TIER_2.0 {
+        None
+    } else {
+        match combiners {
+            None => None,
+            Some([c0, c1]) => {
+                if c0 > 4 || c1 > 4 {
+                    return None;
+                }
+                let map = |c: u32| match c {
+                    0 => D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
+                    1 => D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+                    2 => D3D12_SHADING_RATE_COMBINER_MIN,
+                    3 => D3D12_SHADING_RATE_COMBINER_MAX,
+                    _ => D3D12_SHADING_RATE_COMBINER_SUM,
+                };
+                let _ = D3D12_SHADING_RATE_COMBINER(0);
+                Some([map(c0), map(c1)])
+            }
+        }
+    };
+    Some((sr, comb))
+}
+
+pub(crate) fn shading_rate(list: &HostList, rate: u32, combiners: Option<[u32; 2]>) {
+    let Some(host) = crate::host::host() else { return };
+    let (tier, additional) = host.vrs_caps();
+    if tier == D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED {
+        return;
+    }
+    match sanitize_shading_rate(tier, additional, rate, combiners) {
+        None => {
+            static BAD: std::sync::Once = std::sync::Once::new();
+            BAD.call_once(|| {
+                tracing::warn!(rate, ?combiners, "VRS: unexpected shading rate arguments on slot 124, ignoring");
+            });
+        }
+        Some((sr, comb)) => {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!(rate, ?combiners, tier = tier.0, "VRS: first RSSetShadingRate forwarded to host");
+            });
+            if rate != 0 {
+                static COARSE: std::sync::Once = std::sync::Once::new();
+                COARSE.call_once(|| {
+                    tracing::info!(rate, ?combiners, "VRS: first coarse shading rate forwarded to host");
+                });
+            }
+            // SAFETY: `list.list7` is an open `ID3D12GraphicsCommandList7`, which
+            // derefs to `ID3D12GraphicsCommandList5`.
+            unsafe { list.list7.RSSetShadingRate(sr, comb.as_ref().map(|c| c.as_ptr())) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9140,6 +9263,7 @@ mod picks_tests {
 mod lasts_tests {
     use super::{
         BUILT_KEEP_BYTES, BUILT_POOL_BUDGET_BYTES, BUILT_POOL_MOST, Built, BuiltPool, Counts, LASTS_SHIFT, Lasts, OWED, State,
+        This, is_default_shading_rate, sanitize_shading_rate,
     };
 
     #[test]
@@ -9211,5 +9335,61 @@ mod lasts_tests {
         assert_eq!(state.heaps, [0, 0]);
         assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
         assert!(state.clamp_indirect_cache.is_none());
+    }
+
+    #[test]
+    fn sanitize_shading_rate_respects_tier_and_additional_caps() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADING_RATE, D3D12_SHADING_RATE_COMBINER_MAX, D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+            D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_VARIABLE_SHADING_RATE_TIER_1,
+            D3D12_VARIABLE_SHADING_RATE_TIER_2, D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED,
+        };
+        let t0 = D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+        assert!(sanitize_shading_rate(t0, false, 0, None).is_none());
+
+        // Tier 1: combiners ignored; additional rates only when additional=true.
+        let (sr, comb) = sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_1, false, 5, Some([1, 1])).unwrap();
+        assert_eq!(sr, D3D12_SHADING_RATE(5));
+        assert_eq!(comb, None);
+        let (sr2, _) = sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_1, false, 10, None).unwrap();
+        assert_eq!(sr2, D3D12_SHADING_RATE(5));
+        let (sr3, _) = sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_1, true, 10, None).unwrap();
+        assert_eq!(sr3, D3D12_SHADING_RATE(10));
+
+        // Tier 2: full combiner support and validation.
+        let (sr4, comb4) = sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_2, true, 6, Some([1, 3])).unwrap();
+        assert_eq!(sr4, D3D12_SHADING_RATE(6));
+        assert_eq!(comb4, Some([D3D12_SHADING_RATE_COMBINER_OVERRIDE, D3D12_SHADING_RATE_COMBINER_MAX]));
+        assert_eq!(
+            sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_2, true, 4, Some([0, 0])).unwrap().1,
+            Some([D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH])
+        );
+        assert!(sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_2, true, 7, None).is_none());
+        assert!(sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_2, true, 5, Some([5, 0])).is_none());
+        assert!(sanitize_shading_rate(D3D12_VARIABLE_SHADING_RATE_TIER_2, true, 0x3f0, None).is_none());
+    }
+
+    #[test]
+    fn state_clear_and_reset_clean_reset_shading_rate() {
+        assert!(is_default_shading_rate(0, None));
+        assert!(is_default_shading_rate(0, Some([0, 0])));
+        assert!(!is_default_shading_rate(0, Some([0, 1])));
+        assert!(!is_default_shading_rate(4, Some([0, 0])));
+
+        let mut s = State::default();
+        assert!(s.shading_rate.is_none());
+        assert!(!s.host_vrs_dirty);
+        s.shading_rate = Some((5, Some([1, 1])));
+        s.host_vrs_dirty = true;
+        s.clear();
+        assert!(s.shading_rate.is_none());
+        assert!(!s.host_vrs_dirty);
+        s.host_vrs_dirty = true;
+        s.mark_replay_needed(false);
+        assert!(!s.host_vrs_dirty);
+        // `reset_clean` is called on an already-cleared pooled state (as `s.clear()` above left it).
+        s.reset_clean(0x1234usize as This);
+        assert!(s.shading_rate.is_none());
+        assert!(!s.host_vrs_dirty);
     }
 }

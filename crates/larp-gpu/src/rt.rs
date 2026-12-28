@@ -815,11 +815,19 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    let nz = crate::host::not_zeroed_heap_flag();
     // SAFETY: plain creation of a buffer.
-    let r = unsafe {
+    let mut r = unsafe {
         host.device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+            .CreateCommittedResource(&heap, nz, &desc, state, None, &mut made)
     };
+    if r.is_err() && nz != D3D12_HEAP_FLAG_NONE {
+        made = None;
+        r = unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+        };
+    }
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);

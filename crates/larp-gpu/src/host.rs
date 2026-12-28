@@ -7415,6 +7415,44 @@ impl Drop for CutExecuted {
     }
 }
 
+fn parse_env_bool_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn parse_env_bool_default_off(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether hardware Variable-Rate Shading (Tier 1/2) is forwarded to the
+/// host device (`LARP_VRS`, opt-in default `0`/off; `1`/`on`/`true`/`yes` enables).
+pub(crate) fn vrs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_env_bool_default_off(std::env::var("LARP_VRS").ok().as_deref()))
+}
+
+/// Whether non-zero-dependent layer heaps/buffers opt out of driver zero-init
+/// via `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` (`LARP_CREATE_NOT_ZEROED`, default on).
+pub(crate) fn create_not_zeroed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_env_bool_default_on(std::env::var("LARP_CREATE_NOT_ZEROED").ok().as_deref())
+    })
+}
+
+pub(crate) fn not_zeroed_heap_flag() -> D3D12_HEAP_FLAGS {
+    if create_not_zeroed_enabled() {
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -7503,6 +7541,43 @@ impl Host {
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host device: depth bounds test");
             supported
+        })
+    }
+
+    /// The host device's Variable-Rate Shading tier and whether additional
+    /// shading rates (2x4, 4x2, 4x4) are supported (`D3D12_OPTIONS6`), gated
+    /// by `LARP_VRS`; logged once.
+    pub(crate) fn vrs_caps(&self) -> (D3D12_VARIABLE_SHADING_RATE_TIER, bool) {
+        static CAPS: OnceLock<(D3D12_VARIABLE_SHADING_RATE_TIER, bool)> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let enabled = ok && vrs_enabled();
+            let tier = if enabled {
+                options.VariableShadingRateTier
+            } else {
+                D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED
+            };
+            let additional = enabled && options.AdditionalShadingRatesSupported.as_bool();
+            let tile_size = if ok { options.ShadingRateImageTileSize } else { 0 };
+            tracing::info!(
+                tier = tier.0,
+                additional,
+                tile_size,
+                enabled = vrs_enabled(),
+                queried = ok,
+                "host device: variable-rate shading (LARP_VRS)"
+            );
+            (tier, additional)
         })
     }
 
@@ -14939,17 +15014,31 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let nz = not_zeroed_heap_flag();
         // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
+        let mut made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                nz,
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
                 &mut buffer,
             )
         };
+        if made.is_err() && nz != D3D12_HEAP_FLAG_NONE {
+            buffer = None;
+            made = unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+            };
+        }
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
@@ -15006,22 +15095,29 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let nz = not_zeroed_heap_flag();
+        let open = |flags: D3D12_HEAP_FLAGS, buffer: &mut Option<ID3D12Resource>, data: &mut *mut std::ffi::c_void| unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    flags,
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
-                    &mut buffer,
+                    buffer,
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, None, Some(data))
                 })
         };
+        // SAFETY: plain creation and mapping of an upload buffer.
+        let mut made = open(nz, &mut buffer, &mut data);
+        if made.is_err() && nz != D3D12_HEAP_FLAG_NONE {
+            buffer = None;
+            data = std::ptr::null_mut();
+            made = open(D3D12_HEAP_FLAG_NONE, &mut buffer, &mut data);
+        }
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -18686,6 +18782,28 @@ mod mips_sync_tests {
         }
         for other in [0x73BF, 0x73EF, 0x73F1, 0x73FF, 0x743F, 0x74A0, 0x7550, 0x7590, 0x164E] {
             assert!(!super::rdna3_device(other), "{other:#06x}");
+        }
+    }
+
+    #[test]
+    fn parse_env_bool_default_on_accepts_explicit_off_tokens() {
+        assert!(super::parse_env_bool_default_on(None));
+        assert!(super::parse_env_bool_default_on(Some("1")));
+        assert!(super::parse_env_bool_default_on(Some("true")));
+        assert!(super::parse_env_bool_default_on(Some("")));
+        for off in ["0", "off", "false", "no", " OFF ", "False"] {
+            assert!(!super::parse_env_bool_default_on(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn parse_env_bool_default_off_accepts_explicit_on_tokens() {
+        assert!(!super::parse_env_bool_default_off(None));
+        assert!(!super::parse_env_bool_default_off(Some("")));
+        assert!(!super::parse_env_bool_default_off(Some("0")));
+        assert!(!super::parse_env_bool_default_off(Some("2")));
+        for on in ["1", "on", "true", "yes", " ON ", "Yes"] {
+            assert!(super::parse_env_bool_default_off(Some(on)), "{on}");
         }
     }
 }

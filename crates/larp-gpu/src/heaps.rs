@@ -626,7 +626,8 @@ fn grow_sized(
     size: u64,
     purpose: Purpose,
 ) -> Option<(ID3D12Heap, usize, u64)> {
-    let desc = D3D12_HEAP_DESC {
+    let nz = crate::host::not_zeroed_heap_flag();
+    let mut desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
             Kind::Card | Kind::CardTilesFixed | Kind::CardRt => {
@@ -642,11 +643,16 @@ fn grow_sized(
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | nz,
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let mut made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    if made.is_err() && nz != D3D12_HEAP_FLAG_NONE {
+        desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        // SAFETY: retry without CREATE_NOT_ZEROED.
+        made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    }
     let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
         if len == 0 {

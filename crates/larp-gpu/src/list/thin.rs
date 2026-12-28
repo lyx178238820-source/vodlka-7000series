@@ -1287,6 +1287,7 @@ const ROOT_VIEW: u64 = after(18);
 // its list table leaves those methods unimplemented, so they are not written down).
 const EXTERNAL: u64 = after(22);
 const RT_RECORD: u64 = after(23);
+const SHADING_RATE: u64 = after(24);
 
 /// An external operation queued onto a thin stream by [`defer_external_with`].
 struct External(Box<dyn FnOnce(This) + Send>);
@@ -1514,6 +1515,17 @@ extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+}
+extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const [u32; 2]) {
+    if !crate::host::vrs_enabled() {
+        return;
+    }
+    let comb = super::decode_shading_rate_combiners(base_rate, combiners);
+    let (has, c0, c1) = match comb {
+        Some([a, b]) => (1u64, u64::from(a), u64::from(b)),
+        None => (0u64, 0u64, 0u64),
+    };
+    front(this).put(SHADING_RATE, &[u64::from(base_rate), has, c0, c1]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
@@ -2114,6 +2126,12 @@ fn translate_with(
                 with_held_state(&mut held_state, list, |host, s| s.set_blend_factor(host, factor));
                 continue;
             }
+            SHADING_RATE if w.len() >= 4 => {
+                let base_rate = w[0] as u32;
+                let combiners = if w[1] != 0 { Some([w[2] as u32, w[3] as u32]) } else { None };
+                with_held_state(&mut held_state, list, |host, s| s.set_shading_rate(host, base_rate, combiners));
+                continue;
+            }
             HEAPS => {
                 let ptr = at::<This>(w, 1, n);
                 let heaps = items::<This>(ptr, n);
@@ -2315,7 +2333,7 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
+    (124, shading_rate as *const ()),
 ];
 
 #[cfg(test)]

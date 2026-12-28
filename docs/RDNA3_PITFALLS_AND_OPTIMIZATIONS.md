@@ -201,3 +201,46 @@
 | **`r59_rt_prelude_rewrite`（本轮重写）** | ~`5,950 – 6,320` | **`35.95`（+0.6%）** | **`29.77`（同级）** | **`27.4 ms`（-0.7 ms）** | **`31.7 – 32.7 ms`（-1.5 ms）** | `33.6 ms` | `44.2 ms` | `10.31 GB` |
 
 - **稳定性**：`moved=0`、`refused=0`、`level=0`、`DEFAULT_DESKTOP_LEAK_CHECK windows=0`，无任何 D3D12 设备移除或报错（光追画面/寻址正常）。相对第一轮重写的起点 `r53`（`upscaler_mode` 原为 quality 时平均帧 `34.10`、P99 `36.5 ms`），现在叠加 High 档 + `balanced` 与本轮模块级重写后平均帧已达 `35.95`、1% Low 从 `27.41` 提升到 **`29.77`（+8.6%）**、稳态 P99 帧间隔压进 **`31.7–32.7 ms`**。
+
+
+---
+
+## 十一、2026-12-28 夜间 AMD 官方 RDNA 3 文档核查与实测（VRS Tier 2、`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`）
+
+### 1. `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`（`LARP_CREATE_NOT_ZEROED`，默认开启 `1`）
+- **官方依据**：GPUOpen RDNA 3 内存管理指南与 DirectX 12 Agility SDK 建议，对保证“先写后读”（write-before-read）的缓冲/堆传入 `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`（`0x1000`），省去驱动在分配新堆/资源时的 GPU 清零开销。
+- **代码落点**：
+  - `heaps.rs:grow_sized()`：所有 `Kind::Card` / `CardTilesFixed` / `CardRt` / `Upload` / `ReadBack` / `Shared` 池堆（带失败自动回退无标志重试）。
+  - `poolheap.rs`：Alias Pool 的 `CreateHeap`（带失败回退重试）。
+  - `rt.rs`（约 L821）：RT scratch/AS committed buffer 分配回退路径。
+  - `host.rs`：`readback_buffer` 与 `upload_buffer` 的 committed 回退路径。
+- **严格禁止加 `CREATE_NOT_ZEROED` 的位置（依赖初始清零）**：
+  - `ownedslab.rs`、`shadow.rs` 的 host copy 池；
+  - `host.rs` 的 `uav_buffer_in_heap`、`uav_buffer_in_mapped_heap`、`uav_buffer`、`owned_title_buffer`、`card_mapped_buffer_as`、`shared_buffer`（注释与代码明确写明游戏依赖 committed buffer 初始为 0）；
+  - `rt.rs` 约 L8451 的单元测试辅助 `make_buf`。
+  - 注：`resource.rs` 的流式纹理经由 D3D12MA 分配，其 `shim.cpp` 早已默认开启 `ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED` 与 `D3D12MA_RECOMMENDED_HEAP_FLAGS`，无需重复叠加。
+
+### 2. 硬件 Variable-Rate Shading（`LARP_VRS`，按需开启，**默认关闭 `0`**）
+- **代码现状核查**：此前 `settings.ini` 虽有 `vrs_enabled=on`，但 `list.rs` 把 Xbox 命令列表 **slot 124**（`0x3e0`；newer list 为 `0x3f0`）映射到了 `ignored_state`，VRS 调用被完全丢弃。
+- **实测 RX 7900 XT 能力（`D3D12_FEATURE_D3D12_OPTIONS6`）**：
+  - `VariableShadingRateTier = 2`（Tier 2），`AdditionalShadingRatesSupported = false`（**不支持 2x4 / 4x2 / 4x4**，仅支持 `1x1=0`、`1x2=1`、`2x1=4`、`2x2=5`），`ShadingRateImageTileSize = 8`。
+- **实测 GTA6 Xbox slot 124 ABI（与 PC `RSSetShadingRate` 完全兼容）**：
+  - 签名为 `(this, base_rate: u32, combiners: *const [u32; 2])`。
+  - 日志实测捕获：首次调用 `rate=0 combiners=Some([0, 0])`（`1x1`，combiner 全 `PASSTHROUGH`），城内粗粒度调用 `rate=4 combiners=Some([0, 0])`（`2x1`）；**未出现非指针 combiners 或非法枚举告警**。
+- **安全与零开销设计**：
+  - `list.rs` 与 `list/thin.rs` 顶部检查 `if !crate::host::vrs_enabled() { return; }`，默认关闭时零录制、零加锁、零回放开销。
+  - 开启时经 `draw.rs` 的 `sanitize_shading_rate` 按 Tier 与 `additional` 白名单校验（Tier 1 忽略 combiners、非 `additional` 时将 `>2x2` 钳制到 `2x2`），通过已有的 `list.list7.RSSetShadingRate` 转发（无需 COM QueryInterface）。
+  - **默认 1x1 冗余消除**：新/重置后的 D3D12 命令列表原生默认即为 `(1x1, [PASSTHROUGH, PASSTHROUGH])`。通过 `host_vrs_dirty` 标记，若列表从未设过非默认 rate，则**完全跳过冗余的 `RSSetShadingRate(1x1, [0,0])` D3D12 调用**；只有设过粗粒度 rate 后才在恢复 `1x1` 时下发一次复位。
+  - 不在 slot 125/126/128 挂载盲猜回调（保持 `missing_table` 以便若游戏调用 SRI 相关槽位时能在日志中显式暴露）。
+
+### 3. 踩坑警示：测试环境并发 ROCm GPU 负载污染基准结果
+- 基线 `r59`（22:44 空闲 GPU）跑出了 `35.95 fps / 1%Low 29.77`；随后从 **22:51 起**系统后台自动启动了用户的 ROCm 字幕转录流水线（`Haas-ja-字幕工作台-ROCm\transcribe_srt.py --provider rocm` 及多个 `_audio_child_native.py` 进程），**在同一张 RX 7900 XT 上并发跑 ROCm GPU 推理**，使同场景耗时整体上升约 4 ms（`prep` 看似从 3.2 ms 涨到 4.0–4.8 ms，帧时从 28 ms 涨到 31–33 ms）。
+- **切勿在用户后台有 ROCm GPU 任务时盲测 A/B，也不要为了跑分去杀用户业务进程。** 同一外部负载下的并排对照（同一二进制 `28,576,768 B`）如下：
+
+| 测试轮次 | `LARP_VRS` | `LARP_CREATE_NOT_ZEROED` | 原生平均 FPS | 原生 1% Low | 平均 P99 | `moved` / 错误 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `r60_amd_vrs_notzeroed` | 1 | 1 | `31.51` | `24.22` | `41.3 ms` | `0` / `0` |
+| `r61_vrs_off_nz_on` | 0 | 1 | `31.34` | `24.98` | `40.0 ms` | `0` / `0` |
+| `r62_both_off` | 0 | 0 | `31.95` | `25.45` | `39.3 ms` | `0` / `0` |
+
+- **结论**：在存在 ROCm 抢卡负载的对照中，`LARP_VRS=1` 相比 `both_off` 并未带来正收益（`-0.44 fps`），且游戏发来的 combiners 全为 `[0, 0]`（`PASSTHROUGH`）导致即便绑定 SRI 也难以充分发挥。因此 **`LARP_VRS` 设为默认关闭（`0`）的保留特性**；待 ROCm 转录完全结束、GPU 空闲后如需复测，只需在 `launcher-config.json` 的 `customEnv` 中加入 `"LARP_VRS": "1"` 即可免重编译开启。`LARP_CREATE_NOT_ZEROED=1` 保留默认开启。
