@@ -76,3 +76,14 @@
   - `thin=6`（`r47_pr62_demand_zero`）：原生平均 `40.41 fps`、原生 **1% Low `27.06 fps`**、P99 `37.0 ms`、最差 P99 `44.9 ms`、Hitches `2`、`card_mb` `11.7 GB`、0 报错。
   - `thin=8`（`r48_pr62_thin8`）：原生平均 `39.43 fps`、1% Low `26.77 fps`、P99 `37.4 ms`、最差 P99 `58.5 ms`（尖峰明显更差）、`card_mb` `11.9 GB`。
   - **结论**：本机 16 逻辑核（含核显/后台占用）在 `thin=6, subrenderWorkers=6` 最优，`thin=8` 反而增加线程争用与尖峰延迟，已回退为 `6`。
+
+## 六、2026-12-28 长时间实玩 1% Low 掉帧查证与修正（`keptMipsMb=1024` 累积膨胀）
+
+- **现象**：`05:03` 实玩 12 分钟会话原生平均帧 `27.0 fps`，但原生 1% Low 只有 **`19.6 fps`**（`AvgP99=51.0 ms`，最差 5 秒窗口 `p99=132.2 ms`，共 `64` 次卡顿、`18` 次 `>100ms` 尖峰），`maxCard` 飙升至 **`14,555+ MB`**（超过 `target_mb=14,725`），`moved` 纹理压缩迁移暴增至 **`1,515`**，`kept_mb` 从 `1,023` 被挤掉到 **`12 MB`** 并触发 `level=1` 流式压力。
+- **对照 6 局实玩记录**（`LARP_KEPT_MIPS_MB` 对比 `LARP_MIPS_DEMAND_ZERO`）：
+  - `demand-zero=1` 本身有效：在 `maxCard=14,147 MB` 的 `04:57` 会话中，1% Low 提升到 `19.8 fps` 且 `>100ms` 尖峰减半（`12 -> 5`）。
+  - 元凶是之前“显存换速度”把 `keptMipsMb` 设为 `1024` 并叠加 `LARP_RT_LARGE_BLOCKS=1`（256 KiB 大块页映射降低碎片整理灵活性）和 `LARP_RT_CARD_HEAP_MB=16`：75 秒测试只跑到 `12.8 GB` 掩盖了累积效应，长时间实玩后 `Textures` 池涨到 `4.17 GB` 直接顶满目标线。
+- **修正方案**（保留 `demand-zero=1` 与 `LARP_RT_FAST_TRACE=all`）：
+  - `keptMipsMb` / `LARP_KEPT_MIPS_MB`：`1024` -> `384`；
+  - `LARP_RT_LARGE_BLOCKS`：`"1"` -> `"0"`（恢复 64 KiB 细粒度映射，减少碎片与压缩迁移搬不动的问题）；
+  - `LARP_RT_CARD_HEAP_MB`：`"16"` -> `"8"`。
