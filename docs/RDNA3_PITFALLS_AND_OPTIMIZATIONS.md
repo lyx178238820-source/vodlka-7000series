@@ -66,3 +66,13 @@
 2. 标注 `RDNA 4+` 的功能（如 PR #50 Ray Regeneration `SIGNAL_INDIRECT_SPECULAR`）在 RDNA3 上直接跳过。
 3. 新增运行时环境变量必须同步加入 `crates/larp-gpu/src/pipeline/manifest.rs` 的 `RUNTIME_ONLY` 数组及对应单测列表。
 4. 每次修改 `vodka.exe` 或帧生成 DLL 后，**必须先在隐藏桌面（`WinSta0\LarpHiddenBench`）跑 75 秒 `Bench3D` 对比基线**（`avg_base_fps`、`1%Low_base`、`avg_p99_ms`、`card_mb`、`Hitches`、`level=0`、`refused=0`），确认无退化后再部署给用户实玩；任何用户实玩反馈退化的外部组件立即回滚备份。
+
+## 五、2026-12-28 实测补充（PR #62 与 `LARP_THIN_THREADS`）
+
+- **采纳 PR #62（`LARP_MIPS_DEMAND_ZERO=1`，提交 `943b6c9`）**：
+  - 对 `>=256 KiB` 的流式 mip 读缓冲区池未命中分配改用 `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)`，Windows 按需调零页（demand-zero），省掉 `alloc_zeroed` 在渲染/流式线程上的大块 memset 物理页清零。
+  - 上游 4 组实测平均 1% Low 从 `16.04 fps` 提升到 `20.24 fps`（+26%），渲染线程分配累计耗时从 `~670 ms` 降到 `~42 ms`（-94%）。
+- **A/B 对比 `LARP_THIN_THREADS`（隐藏桌面 75 秒）**：
+  - `thin=6`（`r47_pr62_demand_zero`）：原生平均 `40.41 fps`、原生 **1% Low `27.06 fps`**、P99 `37.0 ms`、最差 P99 `44.9 ms`、Hitches `2`、`card_mb` `11.7 GB`、0 报错。
+  - `thin=8`（`r48_pr62_thin8`）：原生平均 `39.43 fps`、1% Low `26.77 fps`、P99 `37.4 ms`、最差 P99 `58.5 ms`（尖峰明显更差）、`card_mb` `11.9 GB`。
+  - **结论**：本机 16 逻辑核（含核显/后台占用）在 `thin=6, subrenderWorkers=6` 最优，`thin=8` 反而增加线程争用与尖峰延迟，已回退为 `6`。
