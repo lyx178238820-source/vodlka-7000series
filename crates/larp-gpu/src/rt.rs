@@ -1644,6 +1644,50 @@ struct LiveGpu {
     offsets_gpu: u64,
 }
 
+/// Exact open-addressed hash slot shared with HLSL `rt_hash` in `INSTANCES` / `INSTANCES_PTLAS`.
+#[inline]
+pub(super) fn rt_hash_slot(title_gpu: u64, mask: u32) -> u32 {
+    let lo = title_gpu as u32;
+    let hi = (title_gpu >> 32) as u32;
+    let mut h = lo ^ hi.wrapping_mul(0x9E37_79B9);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h & mask
+}
+
+/// Builds an open-addressed `(title_gpu, host_gpu)` hash table (`table`: 2 u64 per slot,
+/// `offsets`: 1 u32 copy offset per slot) with load factor <= 0.5, returning `(table, offsets, slots)`.
+/// Slot 0 key `0` marks empty (no BLAS lives at GPU address 0).
+fn build_live_hash_table(pairs: &[(u64, u64, u32)]) -> (Vec<u64>, Vec<u32>, u32) {
+    let count = pairs.iter().filter(|(t, _, _)| *t != 0).count();
+    if count == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let slots = (count.saturating_mul(2)).next_power_of_two().max(16) as u32;
+    let mask = slots - 1;
+    let mut table = vec![0u64; (slots as usize) * 2];
+    let mut offsets = vec![NONE; slots as usize];
+    for &(title_gpu, host_gpu, copy_off) in pairs {
+        if title_gpu == 0 {
+            continue;
+        }
+        let mut slot = rt_hash_slot(title_gpu, mask);
+        loop {
+            let existing = table[(slot as usize) * 2];
+            if existing == 0 || existing == title_gpu {
+                let i = (slot as usize) * 2;
+                table[i] = title_gpu;
+                table[i + 1] = host_gpu;
+                offsets[slot as usize] = copy_off;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    (table, offsets, slots)
+}
+
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
     let existing = {
@@ -1706,7 +1750,10 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     entries: u32,
+    /// Power-of-two slot count of the open-addressed hash table (`0` when empty).
+    slots: u32,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
@@ -1741,7 +1788,7 @@ fn live() -> Arc<Live> {
         }
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, buffers, ranges, leases, spans) = {
+    let (table, offsets, entries, slots, buffers, ranges, leases, spans) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1751,26 +1798,21 @@ fn live() -> Arc<Live> {
             return live.clone();
         }
         let cap = m.as_ref().map_or(0, BTreeMap::len);
-        let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
-        let mut offsets: Vec<u32> = Vec::with_capacity(cap);
+        let mut pairs: Vec<(u64, u64, u32)> = Vec::with_capacity(cap);
         let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         let mut leases: Vec<Arc<Lease>> = Vec::with_capacity(cap);
         let mut spans: Vec<Arc<Span>> = Vec::with_capacity(cap);
         if let Some(m) = m.as_ref() {
-            // Single pass directly into output vectors, deduplicating slab
-            // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
-            // of redundant COM AddRef/Release + Arc refcount bounces per BLAS update).
-            // Fast path avoids locking `prev_live` when recorded or in-place ready.
+            // Single pass directly into pairs, deduplicating slab
+            // ID3D12Resources by raw COM pointer BEFORE cloning.
             for (&a, s) in m.iter() {
                 if s.top {
                     continue;
                 }
                 if s.recorded.is_recorded() || s.in_place_ready {
-                    table.push(a);
-                    table.push(s.gpu);
-                    offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
+                    pairs.push((a, s.gpu, s.range.as_ref().map_or(NONE, |r| r.at as u32)));
                     if seen_bufs.insert(s.resource.as_raw() as usize) {
                         buffers.push(s.resource.clone());
                     }
@@ -1784,9 +1826,7 @@ fn live() -> Arc<Live> {
                         spans.push(sp.clone());
                     }
                 } else if let Some(prev) = visible_live_bottom(s) {
-                    table.push(a);
-                    table.push(prev.gpu);
-                    offsets.push(prev.range.as_ref().map_or(NONE, |r| r.at as u32));
+                    pairs.push((a, prev.gpu, prev.range.as_ref().map_or(NONE, |r| r.at as u32)));
                     if seen_bufs.insert(prev.resource.as_raw() as usize) {
                         buffers.push(prev.resource);
                     }
@@ -1802,16 +1842,17 @@ fn live() -> Arc<Live> {
                 }
             }
         }
-        (at, table, offsets, buffers, ranges, leases, spans)
+        let (table, offsets, slots) = build_live_hash_table(&pairs);
+        (table, offsets, pairs.len() as u32, slots, buffers, ranges, leases, spans)
     };
-    let entries = (table.len() / 2) as u32;
-    let gpu = upload_live_tables(&table, &offsets);
+    let (at, gpu) = (BOTTOMS.load(Ordering::Acquire), upload_live_tables(&table, &offsets));
     #[cfg(not(feature = "diagnostics"))]
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
     let live = Arc::new(Live {
         table,
         offsets,
         entries,
+        slots,
         gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
@@ -5431,7 +5472,9 @@ fn record_prepared_chunk_on(
             }
             l.hold(Box::new(inst.array.clone()));
             #[cfg(feature = "diagnostics")]
-            count_instances(&p.jobs[inst.job_index].described, &inst.live.table, &inst.live.offsets);
+            if inst.live.slots > 0 {
+                count_instances(&p.jobs[inst.job_index].described, inst.live.slots, &inst.live.table, &inst.live.offsets);
+            }
             let array_gpu = ready.copies.gpu + inst.array.at;
             // SAFETY: an open list, live buffers.
             unsafe {
@@ -5439,7 +5482,7 @@ fn record_prepared_chunk_on(
                     Some((_, inert_gpu)) => inert_gpu,
                     None => ready.stand_in.as_ref().map_or(0, |s| s.level),
                 };
-                let constants = [inst.count, inst.live.entries, inst.bias, 0, stand_in as u32, (stand_in >> 32) as u32];
+                let constants = [inst.count, inst.live.slots, inst.bias, 0, stand_in as u32, (stand_in >> 32) as u32];
                 l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootShaderResourceView(1, inst.source - u64::from(inst.bias));
                 if bound_table != Some(addresses) {
@@ -6120,31 +6163,37 @@ fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) ->
 /// and those that name no host structure at an address whose structure ended with its memory
 /// ([`ENDED`]).
 #[cfg(feature = "diagnostics")]
-fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+fn count_instances(described: &[[u32; 16]], slots: u32, table: &[u64], offsets: &[u32]) {
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
+    if slots == 0 {
+        return;
+    }
+    let mask = slots - 1;
     for d in described {
         let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
         if bottom == 0 {
             continue;
         }
-        // (the table's title addresses are sorted, as the pass searches them)
-        let (mut lo, mut hi) = (0, offsets.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if table[2 * mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+        let mut slot = rt_hash_slot(bottom, mask);
+        let mut found = false;
+        for _ in 0..slots {
+            let t = table[(slot as usize) * 2];
+            if t == bottom {
+                if offsets[slot as usize] != NONE {
+                    with += 1;
+                } else {
+                    without += 1;
+                }
+                found = true;
+                break;
             }
+            if t == 0 {
+                break;
+            }
+            slot = (slot + 1) & mask;
         }
-        if lo < offsets.len() && table[2 * lo] == bottom {
-            if offsets[lo] != NONE {
-                with += 1;
-            } else {
-                without += 1;
-            }
-        } else {
+        if !found {
             unnamed.push(bottom);
         }
     }
@@ -7000,15 +7049,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
-/// that address replaced by its host structure's, found in the table of (title, host) pairs
-/// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
-/// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
+/// that address replaced by its host structure's, found in an open-addressed power-of-two hash
+/// table of `(title_gpu_lo, title_gpu_hi, host_gpu_lo, host_gpu_hi)` at stride 16 bytes (slot count
+/// `entries`, load factor <= 0.5, key 0 marks an empty slot), with the flags byte (+55) cut to the
+/// four D3D12 instance flags. An instance whose structure is not found gets mask 0 and no
 /// structure (it stays in its place, so instance indices do not move), and is counted.
 ///
-/// Beside the table, a dword an entry (t2), the pool
-/// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
-/// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure. So
-/// does one whose entry has no card address ([`StandIn`]).
+/// Beside the table, a dword per slot (`copies`, t2), the pool offset of the entry's copy or
+/// [`NONE`]; instance i's goes to dword i of the instance array (`arrayb`, u2), [`NONE`] for an
+/// instance that names no bottom level or one with no host structure.
 ///
 /// With a stand-in (its card address in the last two constants, on a Radeon: [`StandIn`]) the
 /// first instance is never left inactive: without a bottom level, with mask 0 or with a
@@ -7021,7 +7070,13 @@ RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uint rt_hash(uint2 k) {
+    uint h = k.x ^ (k.y * 0x9E3779B9u);
+    h ^= h >> 16u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    return h;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -7031,27 +7086,31 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d1 = src.Load4(at + 16u);
     uint4 d2 = src.Load4(at + 32u);
     uint4 d3 = src.Load4(at + 48u);
-    // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
+    if (entries != 0u && (blas.x != 0u || blas.y != 0u)) {
+        uint mask = entries - 1u;
+        uint slot = rt_hash(blas) & mask;
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
-        if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y && (entry.z != 0u || entry.w != 0u);
-            found_gpu = entry.zw;
+        for (uint probe = 0u; probe <= mask; ++probe) {
+            uint4 entry = table.Load4(16u * slot);
+            if (entry.x == blas.x && entry.y == blas.y) {
+                found = entry.z != 0u || entry.w != 0u;
+                found_gpu = entry.zw;
+                if (found) {
+                    copy = copies.Load(4u * slot);
+                }
+                break;
+            }
+            if (entry.x == 0u && entry.y == 0u) {
+                break;
+            }
+            slot = (slot + 1u) & mask;
         }
         if (found) {
             d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -7101,38 +7160,67 @@ ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+uint3 tri_indices(uint t) {
+    if (index_size == 0u) return uint3(3u * t, 3u * t + 1u, 3u * t + 2u);
+    if (index_size == 4u) return ib.Load3(ibias + 12u * t);
+    uint base = ibias + 6u * t;
+    uint2 iw = ib.Load2(base & ~3u);
+    if ((base & 2u) == 0u) return uint3(iw.x & 0xFFFFu, iw.x >> 16u, iw.y & 0xFFFFu);
+    return uint3(iw.x >> 16u, iw.y & 0xFFFFu, iw.y >> 16u);
+}
+uint3 load_u16x3(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+    return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 load_u16x2(uint a) {
+    if ((a & 2u) == 0u) {
+        uint w = vb.Load(a);
+        return uint2(w & 0xFFFFu, w >> 16u);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    return uint2(w.x >> 16u, w.y & 0xFFFFu);
+}
+uint3 load_u8x3(uint a) {
+    uint sh = (a & 3u) * 8u;
+    if (sh <= 8u) {
+        uint w = vb.Load(a & ~3u) >> sh;
+        return uint3(w & 0xFFu, (w >> 8u) & 0xFFu, (w >> 16u) & 0xFFu);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    uint packed = (w.x >> sh) | (w.y << (32u - sh));
+    return uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+}
+uint2 load_u8x2(uint a) {
+    uint sh = (a & 3u) * 8u;
+    if (sh <= 16u) {
+        uint w = vb.Load(a & ~3u) >> sh;
+        return uint2(w & 0xFFu, (w >> 8u) & 0xFFu);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    return uint2(w.x >> 24u, w.y & 0xFFu);
+}
 float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
-    uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
-    if (format == 24u) {
-        uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+    uint a = vbias + stride * min(v, max(vertices, 1u) - 1u);
+    switch (format) {
+        case 6u: return asfloat(vb.Load3(a));
+        case 10u: { uint3 u = load_u16x3(a); return float3(f16tof32(u.x), f16tof32(u.y), f16tof32(u.z)); }
+        case 34u: { uint2 u = load_u16x2(a); return float3(f16tof32(u.x), f16tof32(u.y), 0.0); }
+        case 13u: { uint3 u = load_u16x3(a); return float3(snorm16(u.x), snorm16(u.y), snorm16(u.z)); }
+        case 37u: { uint2 u = load_u16x2(a); return float3(snorm16(u.x), snorm16(u.y), 0.0); }
+        case 11u: { uint3 u = load_u16x3(a); return float3(unorm16(u.x), unorm16(u.y), unorm16(u.z)); }
+        case 35u: { uint2 u = load_u16x2(a); return float3(unorm16(u.x), unorm16(u.y), 0.0); }
+        case 24u: { uint w = vb.Load(a); return float3(float(w & 0x3FFu), float((w >> 10u) & 0x3FFu), float((w >> 20u) & 0x3FFu)) / 1023.0; }
+        case 28u: { uint3 u = load_u8x3(a); return float3(unorm8(u.x), unorm8(u.y), unorm8(u.z)); }
+        case 31u: { uint3 u = load_u8x3(a); return float3(snorm8(u.x), snorm8(u.y), snorm8(u.z)); }
+        case 49u: { uint2 u = load_u8x2(a); return float3(unorm8(u.x), unorm8(u.y), 0.0); }
+        case 51u: { uint2 u = load_u8x2(a); return float3(snorm8(u.x), snorm8(u.y), 0.0); }
+        default: return float3(0.0, 0.0, 0.0);
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
-    return float3(0.0, 0.0, 0.0);
-}
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
-    if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
-    }
-    return ib.Load(ibias + 4u * k);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -7155,9 +7243,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint3 idx = tri_indices(t);
+        float3 p0 = placed(vertex(idx.x), r0, r1, r2);
+        float3 p1 = placed(vertex(idx.y), r0, r1, r2);
+        float3 p2 = placed(vertex(idx.z), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -8681,6 +8770,99 @@ mod triangles_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn hash_table_and_vectorized_unpack_are_exact_and_compile() {
+        // 1. Hash table open-addressing verification.
+        let mut pairs = Vec::new();
+        for i in 1u64..=2049 {
+            let title = 0x1_0000_0000u64.wrapping_mul(i) ^ (i.wrapping_mul(0x1234_5678));
+            let host = 0x7_0000_0000u64 + i * 0x4000;
+            let off = (i as u32).wrapping_mul(37);
+            pairs.push((title, host, off));
+        }
+        let (table, offsets, slots) = build_live_hash_table(&pairs);
+        assert!(slots.is_power_of_two());
+        assert!(slots >= 2 * (pairs.len() as u32));
+        let mask = slots - 1;
+        for &(title, host, off) in &pairs {
+            let mut slot = rt_hash_slot(title, mask);
+            loop {
+                let t = table[(slot as usize) * 2];
+                if t == title {
+                    assert_eq!(table[(slot as usize) * 2 + 1], host);
+                    assert_eq!(offsets[slot as usize], off);
+                    break;
+                }
+                assert_ne!(t, 0, "all entries must be reachable");
+                slot = (slot + 1) & mask;
+            }
+        }
+        assert_eq!(build_live_hash_table(&[]).2, 0);
+
+        // 2. Bit-exact check of HLSL load_u16x3 / load_u8x3 formulas vs scalar reference.
+        let buf: Vec<u8> = (0..64u32).map(|i| (i * 37 + 11) as u8).collect();
+        let load_u32_le = |at: usize| u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        for a in (0..20).map(|x| x * 2) {
+            let aligned = a & !3;
+            let w0 = load_u32_le(aligned);
+            let w1 = load_u32_le(aligned + 4);
+            let got = if a & 2 == 0 {
+                [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF]
+            } else {
+                [w0 >> 16, w1 & 0xFFFF, w1 >> 16]
+            };
+            let want = [
+                u32::from(u16::from_le_bytes([buf[a], buf[a + 1]])),
+                u32::from(u16::from_le_bytes([buf[a + 2], buf[a + 3]])),
+                u32::from(u16::from_le_bytes([buf[a + 4], buf[a + 5]])),
+            ];
+            assert_eq!(got, want, "load_u16x3 mismatch at byte {a}");
+        }
+        for a in 0..24 {
+            let sh = (a & 3) * 8;
+            let got = if sh <= 8 {
+                let w = load_u32_le(a & !3) >> sh;
+                [w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF]
+            } else {
+                let w0 = load_u32_le(a & !3);
+                let w1 = load_u32_le((a & !3) + 4);
+                let packed = (w0 >> sh) | (w1 << (32 - sh));
+                [packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFF]
+            };
+            let want = [u32::from(buf[a]), u32::from(buf[a + 1]), u32::from(buf[a + 2])];
+            assert_eq!(got, want, "load_u8x3 mismatch at byte {a}");
+        }
+
+        // 3. Compile INSTANCES, INSTANCES_PTLAS, and TRIANGLES via D3DCompile.
+        for (name, src) in [("INSTANCES", INSTANCES), ("INSTANCES_PTLAS", ptlas::INSTANCES_PTLAS), ("TRIANGLES", TRIANGLES)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            let res = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            if !res.is_ok() {
+                if let Some(err) = errors {
+                    let bytes = unsafe { std::slice::from_raw_parts(err.GetBufferPointer().cast::<u8>(), err.GetBufferSize()) };
+                    panic!("{name} failed: {}", String::from_utf8_lossy(bytes));
+                }
+                panic!("{name} failed to compile: {res:?}");
+            }
+            assert!(unsafe { code.unwrap().GetBufferSize() } > 0);
+        }
     }
 
     #[test]

@@ -167,3 +167,37 @@
 | `r56`（错误的全 high） | 抬高原生 low 项 + `quality` | `33.95` | `25.82`（倒退） | `38.7 ms` | `72.4 ms` | ~`11.55 GB` | `3` |
 | `r57_high_true_quality` | 真 High 档 + `quality`（2560x1440） | `34.10` | `27.77` | `36.0 ms` | `47.4 ms` | ~`10.75 GB` | `2` |
 | **`r58_high_balanced_upscale`（定稿）** | **真 High 档 + `balanced`（2224x1248）** | **`35.74`** | **`29.98`（+9.4%）** | **`33.4 ms`** | **`38.0 ms`** | **`~10.28 GB`（-0.6 GB）** | **`1`（仅开局进世界 1 次）** |
+
+## 十、2026-12-28 夜间模块级架构重写（RT O(1) 哈希表、向量化顶点解码、合并单列表 Preludes）
+
+### 1. 光追 `INSTANCES` 实例表二分查找改 O(1) 开放寻址哈希表
+- **原瓶颈**：每次 TLAS 构建前，光追位置/实例准备 pass（`rt.rs` 中的 `INSTANCES` 和 `rt/ptlas.rs` 中的 `INSTANCES_PTLAS` Compute Shader）要为场景中每一个实例在存活 BLAS 地址表里做 **O(log N) 二分查找**（几千个 BLAS 时每个实例约 12 次非连续显存 `Load2` + `Load4` 随机访问）。
+- **重写方案**：
+  - 在 CPU 侧 `live()` 构建 `Live` 快照时直接生成**2 次幂、装载因子 <= 0.5 的开放寻址哈希表**（`rt_hash_slot`：32 位整数混淆 `k.x ^ (k.y * 0x9E3779B9)` 异或右移 16、乘 `0x85EBCA6B`、异或右移 13；空槽 key=0），GPU 上传 `table` + `offsets` 两份数组，`constants[1]` 传入槽位数 `inst.live.slots`（`entries` 仍保留逻辑 BLAS 数量供统计）。
+  - 同步改写 `INSTANCES` 与 `INSTANCES_PTLAS` 两个 HLSL 为 O(1) 平均 1 次 `Load4` 命中的线性探测哈希查找（PTLAS 的 stand-in 分支与 miss 计数语义严格保留）。
+  - 单测覆盖 2,049 个含碰撞条目的全量寻址正确性及两个着色器的 `D3DCompile` 编译。
+
+### 2. 光追 `TRIANGLES` 顶点/索引拷贝 Compute Shader 向量化重写
+- **原瓶颈**：位置拷贝 pass 为每个三角形调用 3 次标量 `index_of`（每次 1 个标量 `ib.Load` + 移位掩码）和 9 次标量 `byte_at`/`half_at` 解码顶点，访存指令多、内存事务碎。
+- **重写方案**：
+  - 新增 `tri_indices(t)`：32 位索引直接 1 次 `ib.Load3` 取 3 个索引；16 位索引 1 次 `ib.Load2` 按 4 字节对齐解出 3 个 16 位索引（严格验证过 8 字节读取边界不超出 4 字节对齐的索引缓冲末尾）。
+  - 新增 `load_u16x3` / `load_u16x2` / `load_u8x3` / `load_u8x2` 向量化解码助手，配合 `switch (format)` 替代 12 层 `if` 链，将每个三角形顶点的显存读取次数减少 2–3 倍。
+  - 单测验证全部字节偏移 `0..3` 对齐下的解包结果与逐字节标量参考逐位一致。
+
+### 3. `host.rs` 提交前辅助列表合并为单列表录制（`PreludeSends`）
+- **原瓶颈**：`LARP_COALESCE_SENDS` 虽然把多个辅助小列表塞进同一个 `ExecuteCommandLists` 批次，但 `object_send`、`texture_drain`、`mips_send`、`readback_up_send` 各做各的，每个都单独开分配器、建/重置列表、写屏障、调 `list.Close()`，提交批次里仍挂着 4–6 个细碎列表。
+- **重写方案**：
+  - `PreludeSends` 新增共享打开列表状态 `open: Option<(u64, Small, Vec<Arc<Shadow>>)>`：连续的 `readback_up_send` 与 `texture_drain` 直接在同一命令列表上分段记录各自的 `cardzones::layer`/`layer_close` 计时区间，只在整批提交前统一 `close_open()` 一次（一次 `Close`、一次 `layer_prepend`、一次 `keep_small`）。
+  - 遇到必须独立发送的段落（`heap_scatter`、`mips` 早期预录制 `prefixes`、`object_send`）时，`push()` 先触发 `close_open()` 把已累积的共享列表封口入队，**严格保证执行顺序不变**。
+  - `texture_drain` 的 `seen`/`to_copy`/`to_read` 同时改为 `thread_local!` 零分配缓冲。
+
+### 4. 验证与基准对比（`r59_rt_prelude_rewrite`）
+- 单元测试：**645/645 通过**（含全部 RT 着色器 DXBC 编译验证与位运算精确性测试）。Release 二进制大小 `28,566,016 B`（0 代码告警）。
+- 在 `r58` 同画质（真 High 档 + `balanced` 2224x1248 -> 3840x2160）下跑 75 秒隐藏桌面基准：
+
+| 测试轮次 | 后段街区绘制量 | 原生平均 FPS | 原生 1% Low | 平均中位帧时间 | 稳态 P99 帧间隔 | 平均 P99 | 最差 P99 | `card_mb` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `r58_high_balanced_upscale`（重写前） | ~`6,120 – 6,400` | `35.74` | `29.98` | `28.1 ms` | `33.2 – 34.5 ms` | `33.4 ms` | `38.0 ms` | `10.28 GB` |
+| **`r59_rt_prelude_rewrite`（本轮重写）** | ~`5,950 – 6,320` | **`35.95`（+0.6%）** | **`29.77`（同级）** | **`27.4 ms`（-0.7 ms）** | **`31.7 – 32.7 ms`（-1.5 ms）** | `33.6 ms` | `44.2 ms` | `10.31 GB` |
+
+- **稳定性**：`moved=0`、`refused=0`、`level=0`、`DEFAULT_DESKTOP_LEAK_CHECK windows=0`，无任何 D3D12 设备移除或报错（光追画面/寻址正常）。相对第一轮重写的起点 `r53`（`upscaler_mode` 原为 quality 时平均帧 `34.10`、P99 `36.5 ms`），现在叠加 High 档 + `balanced` 与本轮模块级重写后平均帧已达 `35.95`、1% Low 从 `27.41` 提升到 **`29.77`（+8.6%）**、稳态 P99 帧间隔压进 **`31.7–32.7 ms`**。

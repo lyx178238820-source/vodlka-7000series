@@ -48,7 +48,13 @@ RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uint rt_hash(uint2 k) {
+    uint h = k.x ^ (k.y * 0x9E3779B9u);
+    h ^= h >> 16u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    return h;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -58,27 +64,29 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d1 = src.Load4(at + 16u);
     uint4 d2 = src.Load4(at + 32u);
     uint4 d3 = src.Load4(at + 48u);
-    // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
+    if (entries != 0u && (blas.x != 0u || blas.y != 0u)) {
+        uint mask = entries - 1u;
+        uint slot = rt_hash(blas) & mask;
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
-        if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
-            found_gpu = entry.zw;
+        for (uint probe = 0u; probe <= mask; ++probe) {
+            uint4 entry = table.Load4(16u * slot);
+            if (entry.x == blas.x && entry.y == blas.y) {
+                found = true;
+                found_gpu = entry.zw;
+                break;
+            }
+            if (entry.x == 0u && entry.y == 0u) {
+                break;
+            }
+            slot = (slot + 1u) & mask;
         }
         if (found && (d3.x & 0xFF000000u) != 0u) {
             d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
+            copy = copies.Load(4u * slot);
         } else {
             d0 = uint4(0x3F800000u, 0u, 0u, 0u);
             d1 = uint4(0u, 0x3F800000u, 0u, 0u);

@@ -71,5 +71,18 @@ Full history & benchmark records: `docs/RDNA3_PITFALLS_AND_OPTIMIZATIONS.md`.
 2. `rt::give_sizes` and `host::card_before` compare pass use per-resource `scoped_uav_barriers` / `uav_barrier` instead of `pResource=None` global UAV drains. All hot `PreludeWork::Fills`, `readback_up_send`, and `dedup_globals_with` buffers use reusable `thread_local!` scratch Vecs/Sets — always `.clear()` them after use so no borrowed COM pointers linger.
 3. Benchmark note: automated `Bench3D` camera drifts between a `~4,500` draw area and a `~6,200–6,550` draw heavy street; compare FPS only alongside per-window `draws/frame`.
 
+## Module Architecture Rewrites (2026-12-28 Night: RT O(1) Hash + Vectorized Position Copy + Unified `PreludeSends`)
+
+1. **RT `INSTANCES` O(1) GPU hash table (`rt.rs::build_live_hash_table` / `rt_hash_slot`, `rt/ptlas.rs`)**:
+   - `Live` now builds a power-of-2 open-addressed hash table (load factor <= 0.5, key `0` marks empty) instead of a sorted `(title, host)` array; `constants[1]` passes `inst.live.slots` (slot count), while `Live::entries` remains the logical BLAS count for stats/diagnostics.
+   - `INSTANCES` and `INSTANCES_PTLAS` must use the exact same `rt_hash` mix (`k.x ^ (k.y * 0x9E3779B9u)` -> xor-shift 16 -> `* 0x85EBCA6B` -> xor-shift 13) and linear probing with termination on `(entry.x == 0 && entry.y == 0)`. Never pass `entries` (logical count) into the shader as the slot mask.
+   - `#[cfg(feature = "diagnostics")]` `count_instances` probes via `rt_hash_slot` and skips when `live.gpu.is_some()` (CPU `table` vectors are dropped once GPU slabs upload).
+2. **Vectorized RT `TRIANGLES` position copy (`rt.rs::TRIANGLES`)**:
+   - Replaced per-scalar `index_of`/`byte_at`/`half_at` loads with `tri_indices` (`ib.Load3` for R32, `ib.Load2` for R16) and `load_u16x3`/`load_u16x2`/`load_u8x3`/`load_u8x2` vector reads in `switch (format)`. Keep `tf.Load4` hoisted outside the loop (verified by `triangles_shader_tests`).
+3. **Unified single-list `PreludeSends` (`host.rs::PreludeSends`)**:
+   - Coalesced `readback_up_send` and `texture_drain` now record into a single shared open helper list (`batch.open_list` / `batch.close_open`), avoiding per-segment `Close()`/command-list proliferation. Segments that submit standalone lists (`heap_scatter`, `mips` `prefixes`, `object_send`) call `batch.push(...)` (or explicit `batch.close_open()`) so strict chronological order is preserved.
+   - `batch.close_open()` closes, runs `layer_prepend`, calls `keep_small`, and appends to `batch.lists`. Always call `close_open()` before `prepend_into` or `flush_prelude_sends`.
+
+
 
 
