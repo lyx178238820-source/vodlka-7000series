@@ -63,6 +63,13 @@ Full history & benchmark records: `docs/RDNA3_PITFALLS_AND_OPTIMIZATIONS.md`.
 4. **Thin worker & Present pacing**:
    - `list/thin.rs` spins 48 iterations on `target.done()` before `Condvar::wait_timeout` to avoid kernel sleeps on micro-chunks; `LARP_THIN_THREADS=6` and `LARP_PRESENT_MAX_INFLIGHT=2` remain the measured sweet spot (`inflight=3` tested slightly lower avg fps: `36.66` vs `37.26`).
 5. **RT CPU/VRAM switches verified on (`launcher-config.json`)**:
-   - `LARP_OPT_RT_KEPT_PLACE="1"`, `LARP_RT_REHYDRATE_FAST_BUILD="1"` (`PREFER_FAST_BUILD` for rehydrated BLASes). Keep `LARP_OPT_RT_NO_POSITIONS="0"` (`shader-replace/` holds 161 files) and `LARP_PTLAS="0"`.
+   - `LARP_OPT_RT_KEPT_PLACE="1"`, `LARP_RT_REHYDRATE_FAST_BUILD="1"` (`PREFER_FAST_BUILD` for rehydrated BLASes), and `LARP_RT_SCOPED_BARRIERS="1"` (Round 2: scopes post-build BLAS/TLAS UAV barriers to exact destination/pool/counts resources; verified 644/644 tests and zero errors). Keep `LARP_OPT_RT_NO_POSITIONS="0"` (`shader-replace/` holds 161 files) and `LARP_PTLAS="0"`.
+
+## Round 2 Barrier & Zero-Alloc Optimizations (2026-12-28 PM)
+
+1. `barriers::around()` uses `layout_sync_access(layout)` so `bracket()` transitions from known layouts (`RENDER_TARGET`, `UNORDERED_ACCESS`, `DEPTH_STENCIL_*`, `COPY_*`, `GENERIC_READ`) drain only the owning stage rather than `SYNC_ALL`/`ACCESS_COMMON`. `LAYOUT_COMMON` and unknown layouts keep `(SYNC_ALL, ACCESS_COMMON)`.
+2. `rt::give_sizes` and `host::card_before` compare pass use per-resource `scoped_uav_barriers` / `uav_barrier` instead of `pResource=None` global UAV drains. All hot `PreludeWork::Fills`, `readback_up_send`, and `dedup_globals_with` buffers use reusable `thread_local!` scratch Vecs/Sets — always `.clear()` them after use so no borrowed COM pointers linger.
+3. Benchmark note: automated `Bench3D` camera drifts between a `~4,500` draw area and a `~6,200–6,550` draw heavy street; compare FPS only alongside per-window `draws/frame`.
+
 
 

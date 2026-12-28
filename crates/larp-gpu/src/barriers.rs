@@ -419,6 +419,35 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+/// Sync and access scope of an existing host layout for [`around`], avoiding
+/// blanket `SYNC_ALL` / `ACCESS_COMMON` pipeline drains on RDNA3 whenever the
+/// texture is already in a specific layout (`RENDER_TARGET`, `UNORDERED_ACCESS`,
+/// `DEPTH_STENCIL_*`, `SHADER_RESOURCE`, `COPY_*`, `GENERIC_READ`).
+pub(crate) fn layout_sync_access(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, 0x8), // ACCESS_RENDER_TARGET
+        LAYOUT_UNORDERED_ACCESS => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE | 0x40),
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, 0x40), // ACCESS_DEPTH_STENCIL_READ
+        LAYOUT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        LAYOUT_RESOLVE_SOURCE => (0x400, 0x2000), // SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE
+        LAYOUT_RESOLVE_DEST => (0x400, 0x1000), // SYNC_RESOLVE, ACCESS_RESOLVE_DEST
+        LAYOUT_SHADING_RATE_SOURCE => (SYNC_PIXEL_SHADING, 0x1_0000), // ACCESS_SHADING_RATE_SOURCE
+        LAYOUT_GENERIC_READ => (
+            SYNC_ALL_SHADING | SYNC_COPY,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        ),
+        LAYOUT_DIRECT_GENERIC_READ => (
+            SYNC_ALL_SHADING | SYNC_COPY | SYNC_DEPTH_STENCIL,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | 0x40,
+        ),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
@@ -427,8 +456,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = layout_sync_access(layout);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -969,52 +997,58 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         // 1. Merge entries with identical sync masks when neither uses
         //    `NO_ACCESS` and the combined access pair still satisfies
         //    `Global::global_takes()`.
-        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
-        for &g in kept.iter() {
-            if has_split(g) {
-                merged.push(g);
-                continue;
-            }
-            let mut combined = false;
-            for prev in &mut merged {
-                if has_split(*prev) {
+        thread_local! {
+            static MERGED_SCRATCH: std::cell::RefCell<Vec<Global>> = std::cell::RefCell::new(Vec::with_capacity(32));
+        }
+        MERGED_SCRATCH.with_borrow_mut(|merged| {
+            merged.clear();
+            for &g in kept.iter() {
+                if has_split(g) {
+                    merged.push(g);
                     continue;
                 }
-                if prev.sync == g.sync
-                    && let (Some(a0), Some(a1)) =
-                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
-                {
-                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
-                    if candidate.global_takes() {
-                        *prev = candidate;
-                        combined = true;
-                        break;
+                let mut combined = false;
+                for prev in merged.iter_mut() {
+                    if has_split(*prev) {
+                        continue;
+                    }
+                    if prev.sync == g.sync
+                        && let (Some(a0), Some(a1)) =
+                            (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+                    {
+                        let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                        if candidate.global_takes() {
+                            *prev = candidate;
+                            combined = true;
+                            break;
+                        }
                     }
                 }
+                if !combined {
+                    merged.push(g);
+                }
             }
-            if !combined {
-                merged.push(g);
+            // 2. Drop entries covered on both sync and both access slots by
+            //    another entry in the same call (exact duplicates keep the
+            //    first). Split entries are neither dropped nor coverers.
+            kept.clear();
+            for (i, &g) in merged.iter().enumerate() {
+                let covered = !has_split(g)
+                    && merged.iter().enumerate().any(|(j, &other)| {
+                        i != j
+                            && !(g == other && i < j)
+                            && !has_split(other)
+                            && sync_covers(other.sync[0], g.sync[0])
+                            && sync_covers(other.sync[1], g.sync[1])
+                            && access_covers(other.access[0], g.access[0])
+                            && access_covers(other.access[1], g.access[1])
+                    });
+                if !covered {
+                    kept.push(g);
+                }
             }
-        }
-        // 2. Drop entries covered on both sync and both access slots by
-        //    another entry in the same call (exact duplicates keep the
-        //    first). Split entries are neither dropped nor coverers.
-        kept.clear();
-        for (i, &g) in merged.iter().enumerate() {
-            let covered = !has_split(g)
-                && merged.iter().enumerate().any(|(j, &other)| {
-                    i != j
-                        && !(g == other && i < j)
-                        && !has_split(other)
-                        && sync_covers(other.sync[0], g.sync[0])
-                        && sync_covers(other.sync[1], g.sync[1])
-                        && access_covers(other.access[0], g.access[0])
-                        && access_covers(other.access[1], g.access[1])
-                });
-            if !covered {
-                kept.push(g);
-            }
-        }
+            merged.clear();
+        });
         return;
     }
     if kept.len() <= 1 {
@@ -1034,6 +1068,32 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         }
     }
     kept.truncate(write);
+}
+
+#[cfg(test)]
+mod round2_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn layout_sync_access_matches_layout_compatibility() {
+        assert_eq!(layout_sync_access(LAYOUT_UNDEFINED), (SYNC_NONE, ACCESS_NO_ACCESS));
+        assert_eq!(layout_sync_access(LAYOUT_RENDER_TARGET), (SYNC_RENDER_TARGET, 0x8));
+        assert_eq!(layout_sync_access(LAYOUT_UNORDERED_ACCESS), (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS));
+        assert_eq!(layout_sync_access(LAYOUT_DEPTH_STENCIL_READ), (SYNC_DEPTH_STENCIL, 0x40));
+        assert_eq!(layout_sync_access(LAYOUT_COPY_SOURCE), (SYNC_COPY, ACCESS_COPY_SOURCE));
+        assert_eq!(layout_sync_access(LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON));
+
+        for (l, exp_sync) in [
+            (LAYOUT_RENDER_TARGET, SYNC_RENDER_TARGET),
+            (LAYOUT_UNORDERED_ACCESS, SYNC_ALL_SHADING),
+            (LAYOUT_GENERIC_READ, SYNC_ALL_SHADING | SYNC_COPY),
+            (LAYOUT_COMMON, SYNC_ALL),
+        ] {
+            let (s, a) = layout_sync_access(l);
+            assert_eq!(s, exp_sync);
+            assert_ne!(a, ACCESS_NO_ACCESS);
+        }
+    }
 }
 
 impl Read {

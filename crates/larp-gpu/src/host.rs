@@ -7767,43 +7767,52 @@ impl Host {
                     // Adjacent fills use separate scratch allocations. Order
                     // their sources once and transition each scratch buffer
                     // once, after all its copies.
-                    let mut chunks: FastSet<usize> = FastSet::default();
-                    let mut uav_seen: FastSet<usize> = FastSet::default();
-                    let mut uav_res: Vec<&ID3D12Resource> = Vec::new();
-                    let mut read = Vec::new();
-                    // SAFETY: the title lists keep the source and scratch
-                    // buffers alive through the submission.
-                    unsafe {
-                        // Issue #206: `D3D12_RESOURCE_STATE_GENERIC_READ` includes
-                        // `INDEX_BUFFER` and `PIXEL_SHADER_RESOURCE`, which are illegal on
-                        // `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists (`DXGI_ERROR_INVALID_CALL`).
-                        let read_state = if list.GetType()
-                            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
-                        {
-                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                                | D3D12_RESOURCE_STATE_COPY_SOURCE
-                        } else {
-                            D3D12_RESOURCE_STATE_GENERIC_READ
-                        };
-                        for (_, _, shadow, _, _) in &fills {
-                            if uav_seen.insert(shadow.buffer.as_raw() as usize) {
-                                uav_res.push(&shadow.buffer);
-                            }
-                        }
-                        if !uav_res.is_empty() {
-                            let uavs: Vec<D3D12_RESOURCE_BARRIER> = uav_res.iter().map(|r| uav_barrier(r)).collect();
-                            list.ResourceBarrier(&uavs);
-                        }
-                        for (chunk, at, shadow, from, len) in fills {
-                            list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
-                            if chunks.insert(chunk.as_raw() as usize) {
-                                read.push(transition(&chunk, D3D12_RESOURCE_STATE_COPY_DEST, read_state));
-                            }
-                        }
-                        list.ResourceBarrier(&read);
+                    thread_local! {
+                        static FILL_TLS: std::cell::RefCell<(FastSet<usize>, FastSet<usize>, Vec<D3D12_RESOURCE_BARRIER>, Vec<D3D12_RESOURCE_BARRIER>)> =
+                            std::cell::RefCell::new((FastSet::default(), FastSet::default(), Vec::new(), Vec::new()));
                     }
+                    FILL_TLS.with_borrow_mut(|(chunks, uav_seen, uavs, read)| {
+                        chunks.clear();
+                        uav_seen.clear();
+                        uavs.clear();
+                        read.clear();
+                        // SAFETY: the title lists keep the source and scratch
+                        // buffers alive through the submission.
+                        unsafe {
+                            // Issue #206: `D3D12_RESOURCE_STATE_GENERIC_READ` includes
+                            // `INDEX_BUFFER` and `PIXEL_SHADER_RESOURCE`, which are illegal on
+                            // `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists (`DXGI_ERROR_INVALID_CALL`).
+                            let read_state = if list.GetType()
+                                == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
+                            {
+                                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                    | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                                    | D3D12_RESOURCE_STATE_COPY_SOURCE
+                            } else {
+                                D3D12_RESOURCE_STATE_GENERIC_READ
+                            };
+                            for (_, _, shadow, _, _) in &fills {
+                                if uav_seen.insert(shadow.buffer.as_raw() as usize) {
+                                    uavs.push(uav_barrier(&shadow.buffer));
+                                }
+                            }
+                            if !uavs.is_empty() {
+                                list.ResourceBarrier(uavs);
+                            }
+                            for (chunk, at, shadow, from, len) in fills {
+                                list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
+                                if chunks.insert(chunk.as_raw() as usize) {
+                                    read.push(transition(&chunk, D3D12_RESOURCE_STATE_COPY_DEST, read_state));
+                                }
+                            }
+                            if !read.is_empty() {
+                                list.ResourceBarrier(read);
+                            }
+                        }
+                        uavs.clear();
+                        read.clear();
+                    });
                 }
             }
             if title.is_none() {
@@ -7898,17 +7907,23 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote to these destinations, first
                 // (per-resource UAV barriers so unrelated GPU UAV work is not stalled).
-                {
-                    let mut seen: FastSet<usize> = FastSet::default();
-                    let mut res: Vec<&ID3D12Resource> = Vec::new();
+                thread_local! {
+                    static READBACK_UAV_TLS: std::cell::RefCell<(FastSet<usize>, Vec<D3D12_RESOURCE_BARRIER>)> =
+                        std::cell::RefCell::new((FastSet::default(), Vec::new()));
+                }
+                READBACK_UAV_TLS.with_borrow_mut(|(seen, uavs)| {
+                    seen.clear();
+                    uavs.clear();
                     for send in &owned {
                         if seen.insert(send.copy.buffer.as_raw() as usize) {
-                            res.push(&send.copy.buffer);
+                            uavs.push(uav_barrier(&send.copy.buffer));
                         }
                     }
-                    let uavs: Vec<D3D12_RESOURCE_BARRIER> = res.iter().map(|r| uav_barrier(r)).collect();
-                    list.ResourceBarrier(&uavs);
-                }
+                    if !uavs.is_empty() {
+                        list.ResourceBarrier(uavs);
+                    }
+                    uavs.clear();
+                });
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
@@ -9556,16 +9571,27 @@ impl Host {
                     } else {
                         crate::cardzones::layer(list, false, NAME);
                     }
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote to the compared buffers, first
+                    // (per-resource UAV barriers instead of stalling all unrelated GPU UAV work).
+                    {
+                        thread_local! {
+                            static COMPARE_UAV_TLS: std::cell::RefCell<(FastSet<usize>, Vec<D3D12_RESOURCE_BARRIER>)> =
+                                std::cell::RefCell::new((FastSet::default(), Vec::new()));
+                        }
+                        COMPARE_UAV_TLS.with_borrow_mut(|(seen, uavs)| {
+                            seen.clear();
+                            uavs.clear();
+                            for r in plan.ranges.iter().filter(|r| r.compared) {
+                                if seen.insert(r.shadow.buffer.as_raw() as usize) {
+                                    uavs.push(uav_barrier(&r.shadow.buffer));
+                                }
+                            }
+                            if !uavs.is_empty() {
+                                list.ResourceBarrier(uavs);
+                            }
+                            uavs.clear();
+                        });
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());

@@ -121,3 +121,24 @@
 | `r52_final_verify`（最终部署版，源缓冲区 UAV 修正） | 全套重写 + `inflight=2`（后段绘制量涨至 `6,261–6,349` draws，+35%） | **`35.67`（+10.0%）** | **`28.4`（+10.7%）** | `27.4 ms` | **`35.2 ms`** | **`32.9 – 34.4 ms`** | `card_mb` ~`11.0 GB`，`moved=0`，`level=0`，3D 稳态 0 卡顿 |
 
 - **最终选定**：`LARP_PRESENT_MAX_INFLIGHT="2"`（稳态 P99 更低、帧间隔更平滑，且平均帧与 1% Low 均略胜 `inflight=3`）。所有卡顿均只出现在开局菜单切换（`draws=1` 或首次进 3D 的 `thin_wait` / `present`），3D 稳态 0 卡顿。
+
+## 八、2026-12-28 傍晚第二轮全链路优化（Bracket 精确屏障、RT 构建屏障按资源收窄、热路径零分配）
+
+### 1. 本轮定位与修改
+- `barriers::around()`（`bracket()` 的进出屏障，用于 Present、UI 叠加层、回读与 mip 拷贝）原先把所有非 `UNDEFINED` 布局统一当成 `SYNC_ALL / ACCESS_COMMON` 处理；新增 `layout_sync_access(layout)` 后，从 `RENDER_TARGET`、`UNORDERED_ACCESS`、`DEPTH_STENCIL_*`、`COPY_*`、`GENERIC_READ` 等确定布局进出的屏障只同步对应阶段与缓存。
+- `rt::give_sizes()` 原本为了每次几字节的 BLAS/TLAS 压缩尺寸回写就发一次全局 `pResource=None` UAV 屏障，现改为对写入的目标缓冲区做 `scoped_uav_barriers` 精确屏障。
+- `host.rs` 的 `card_before` 比较 pass 同样把最后的全局 UAV 屏障改为仅针对被比较缓冲区 `r.shadow.buffer` 的去重 UAV 屏障（至此 `host.rs` 热路径已无任何 `pResource=None` 的全局 UAV 停顿）。
+- 热路径分配消除：`PreludeWork::Fills`、`readback_up_send`、`compare of card copies` 的 UAV 屏障数组与 `dedup_globals_with` 的合并缓冲全部改为 `thread_local!` 复用缓冲（用后立即 `.clear()`，绝不残留借用指针）。
+- 开启 `LARP_RT_SCOPED_BARRIERS="1"`（已在 `manifest.rs` 的 `RUNTIME_ONLY` 列表内，不触发 PSO 重编）：把每批 BLAS/TLAS 构建之后的全局 UAV 等待收窄为构建目标、位置池与实例计数器的逐资源屏障。
+
+### 2. A/B 验证与场景负载对照
+- 单元测试：**644/644 通过**（新增 `layout_sync_access` 兼容性测试）；Release 二进制大小 `28,559,872 B`。
+
+| 测试轮次 | 配置 | 后段街区绘制量 (`draws/frame`) | 原生平均 FPS | 原生 1% Low | 稳态 P99 帧间隔 | 稳定性 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `r52_final_verify` | 第一轮重写完成 | `6,261 – 6,349` | `35.67` | `28.40` | `32.9 – 34.4 ms` | `moved=0`，`level=0`，0 报错 |
+| `r53_round2_opt` | 第二轮完成 + `LARP_RT_SCOPED_BARRIERS=1` | `6,108 – 6,555` | **`34.10`**（重街区段内 `32.6–33.7`） | `27.41` | `32.6 – 37.6 ms` | `moved=0`，`level=0`，Hitches 仅 `2`（全在开局菜单） |
+| `r54_no_rt_scoped`（对照） | 第二轮完成 + `LARP_RT_SCOPED_BARRIERS=0` | `6,143 – 6,414` | `33.46`（重街区段内 `32.9–33.7`） | `27.44` | `33.0 – 34.3 ms` | `moved=0`，`level=0` |
+
+- **重要测试方法经验（记录防误判）**：`Bench3D` 自动镜头在不同时刻漂移到的街区绘制负载不同——轻场景稳定在 `~4,500` draws（对应平均帧 `37+`），重街道段在 `~6,150–6,550` draws（对应平均帧 `32.5–35.7`）。因此**对比两次基准必须核对同一时段的 `draws/frame`**，不能只看全程平均值就把场景负载变化误当成代码退化。
+- **最终保留配置**：`LARP_RT_SCOPED_BARRIERS="1"`（与 `=0` 在同负载重街区帧率一致，但平均帧略高、开局卡顿更少），其余 `keptMipsMb=512`、`inflight=2`、`LARP_OPT_RT_KEPT_PLACE=1`、`LARP_RT_REHYDRATE_FAST_BUILD=1` 保持不变。

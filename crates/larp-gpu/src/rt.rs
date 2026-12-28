@@ -5911,7 +5911,7 @@ fn give_sizes(
             l.keep(&post.resource);
         }
     }
-    let mut copied = false;
+    let mut written: Vec<ID3D12Resource> = Vec::new();
     for (_, rec_idx, k, slot) in descs {
         let p = &chunk[*rec_idx];
         let job = &p.jobs[*k];
@@ -5953,13 +5953,14 @@ fn give_sizes(
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
-            copied = true;
+            written.push(copy.buffer.clone());
         }
     }
-    if copied {
-        // Preserve the ordering after GPU copies into title memory.
+    if !written.is_empty() {
+        // Preserve the ordering after GPU copies into title memory, scoped to
+        // the exact destination copies so unrelated GPU UAV work is not stalled.
         // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { l.list.ResourceBarrier(&scoped_uav_barriers(written.iter())) };
     }
 }
 
