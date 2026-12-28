@@ -1647,16 +1647,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.twins.is_empty() {
-                if read.textures.is_empty() && read.kept == [FULL] && list.try_mark_full_synced() {
-                    // Already fully synchronized with nothing recorded since.
-                } else {
-                    list.clear_full_synced();
-                    list.note_barriers(&read.kept, &read.textures);
-                    list.bump_indirect_epoch();
-                    record(&list.list7, &read.kept, &read.textures);
-                }
+                list.note_barriers(&read.kept, &read.textures);
+                list.bump_indirect_epoch();
+                record(&list.list7, &read.kept, &read.textures);
             } else {
-                list.clear_full_synced();
                 list.note_gpu_barrier_work();
                 list.bump_indirect_epoch();
                 record(&list.list7, &read.kept, &read.textures);
@@ -1703,9 +1697,6 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
-    if list.try_mark_full_synced() {
-        return;
-    }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);

@@ -754,7 +754,8 @@ pub(super) fn format_deadlock_snapshot(s: &DeadlockSnapshot) -> String {
 /// 采集当前全部宿主队列 Fence 与队头 Flight 的非阻塞快照（绝不持有或死等提交锁）。
 fn should_drain_present(cooldown: u8, slow_mask: u8, prev_draws: u64, cur_draws: u64) -> bool {
     let menu_exit_spike = prev_draws < 2500 && cur_draws >= 4500;
-    menu_exit_spike || (cooldown == 0 && slow_mask.count_ones() >= 3)
+    let scene_surge_spike = cur_draws >= 6500 && cur_draws >= prev_draws.saturating_add(3000);
+    menu_exit_spike || scene_surge_spike || (cooldown == 0 && slow_mask.count_ones() >= 3)
 }
 
 pub(super) fn deadlock_snapshot(queue: usize, target: u64, done: u64) -> String {
@@ -2513,9 +2514,6 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
-    /// True when the last GPU operation recorded on this list left a `FULL`
-    /// (`SYNC_ALL` / `ACCESS_COMMON`) barrier in effect with no intervening work.
-    full_synced: std::sync::atomic::AtomicBool,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
     synced_twin: Mutex<Option<TwinSync>>,
@@ -7725,7 +7723,6 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
-                full_synced: std::sync::atomic::AtomicBool::new(false),
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
@@ -12587,7 +12584,6 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
-        self.full_synced.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -12680,7 +12676,6 @@ impl HostList {
     /// Only known read-only work can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
-        self.full_synced.store(false, Ordering::Relaxed);
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {
@@ -12691,17 +12686,6 @@ impl HostList {
     /// A synchronization-only command recorded natively.
     pub(crate) fn note_gpu_barrier_work(&self) {
         self.note_gpu_commands(|| true);
-    }
-
-    /// Returns `true` if a `FULL` barrier already governs everything recorded
-    /// since (so a redundant consecutive `FULL` barrier may be skipped), and
-    /// marks `full_synced` otherwise.
-    pub(crate) fn try_mark_full_synced(&self) -> bool {
-        self.full_synced.swap(true, Ordering::Relaxed)
-    }
-
-    pub(crate) fn clear_full_synced(&self) {
-        self.full_synced.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
@@ -16130,7 +16114,10 @@ impl Host {
             let prev_draws = PREV_FRAME_DRAWS.swap(cur_draws, Ordering::Relaxed);
             if adapt_on && prev_flown != 0 && should_drain_present(cooldown, slow_mask, prev_draws, cur_draws) {
                 let wait_t0 = std::time::Instant::now();
-                let deadline = wait_t0 + std::time::Duration::from_millis(20);
+                let is_surge = (prev_draws < 2500 && cur_draws >= 4500)
+                    || (cur_draws >= 6500 && cur_draws >= prev_draws.saturating_add(3000));
+                let bound_ms = if is_surge { 35 } else { 20 };
+                let deadline = wait_t0 + std::time::Duration::from_millis(bound_ms);
                 let mut line_guard = line();
                 while FINISHED.load(Ordering::Acquire) < prev_flown {
                     let now = std::time::Instant::now();
@@ -18773,6 +18760,11 @@ mod mips_sync_tests {
         assert!(!super::should_drain_present(0, 0, 5000, 7049));
         assert!(super::should_drain_present(0, 0b111, 5000, 5200));
         assert!(!super::should_drain_present(5, 0b111, 5000, 5200));
+        // Scene surge: 2,737 -> 9,066 draws must trigger even during cooldown.
+        assert!(super::should_drain_present(0, 0, 2737, 9066));
+        assert!(super::should_drain_present(10, 0, 2737, 9066));
+        // Steady heavy-scene +2,000 draw variation must not trigger.
+        assert!(!super::should_drain_present(0, 0, 6000, 8000));
     }
 
     #[test]

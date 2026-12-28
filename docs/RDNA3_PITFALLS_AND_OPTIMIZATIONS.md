@@ -274,3 +274,15 @@
   - 日志确认 0 条 `VRS:` 转发，稳态段帧时中位数恢复至 **`27.3–29.5 ms`**（相比 VRS 开启时的 `30–32 ms` 明显下降），多数窗口 `P99` 回到 **`39.6–40.7 ms`**。
   - 脚本里显示的 16 样本 `avg_p99=48.0 ms` 仍是因为检测器在进世界后第 8–11 秒（`draws` 突增到 9,895 的首次世界流式加载点）捕获了 3 次一次性构建尖峰（`thin_wait_ms=304 ms` + `present_ms=123.6 ms`，`present_ms` 是游戏首次进街区 `Present` 阻塞而非层内 D3D12 错误）；10 秒后完全平稳。
   - 顺带记录：若前台已打开启动器窗口 `VODKA-RDNA`（`vodka-launcher`），脚本的 `DEFAULT_DESKTOP_LEAK_CHECK` 正则匹配 `vodka` 会将其误计为 `windows=1`；游戏进程退出后 Default 桌面实际残留窗口为 0。
+
+## 十二、2026-12-29 00:15 实机锁死修复（`2,737 -> 9,066` Draw 陡增漏检 + 冗余 `full_synced` 移除）
+
+- **故障签名**（`launcher.log` 00:15:33）：
+  - 无 Windows TDR（系统事件日志无 Display/AMD 驱动重置），但 `larp-relay` 卡在图形队列 `CardWait target=514262 done=514261` 超过 30s，触发 `LARP_CARD_WAIT_BOUND_S` 主动退出 `0x887A0005`。
+  - 崩溃前 30 秒 `sl.dlss_g.dll`（`dlssg-to-xefg`）持续报 `waitCPUFence Wait on gpu fence timed out after 500ms` 与 `CPU pacer is skipping the frame`，`thread 17988` 卡 `LineWait at 0x8`（飞行列表满）。
+- **根因**：
+  1. `host.rs` 的 `should_drain_present` 原先只匹配 `prev_draws < 2500 && cur_draws >= 4500`（菜单直接回主街区）。本次锁死前 5 秒 draws 从 **`2,737`（室内/中负载）涨到 `9,066`（重型街景）**，`2,737` 比 `2500` 高了 237，未触发排空，直接砸进 Streamline 导致 GPU 围栏死锁。
+  2. `barriers.rs` 的 `HostList::full_synced` 标记在 `title_groups` 分支逻辑有误，且 `sync_wait` 跳过时漏掉了 `bump_indirect_epoch()`（若某 GPU 辅助调用未调 `note_gpu_work()`，可能复用脏的 `ClampIndirectCache` 导致 `[mesh ...]` 间接绘制参数竞争挂起 GPU）。
+- **修复**：
+  - `should_drain_present` 新增 `scene_surge_spike`：`cur_draws >= 6500 && cur_draws >= prev_draws + 3000`（冷却期亦生效），遇到 Draw 陡增时执行 **35ms** 有界队列预排空（普通慢帧保持 20ms，稳态不受影响）。
+  - 完全移除 `HostList::full_synced` 去重跳过逻辑，`title_groups` / `sync_wait` 每次均完整下发屏障并递增 `indirect_epoch`。
