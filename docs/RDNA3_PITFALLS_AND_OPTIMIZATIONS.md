@@ -84,6 +84,6 @@
   - `demand-zero=1` 本身有效：在 `maxCard=14,147 MB` 的 `04:57` 会话中，1% Low 提升到 `19.8 fps` 且 `>100ms` 尖峰减半（`12 -> 5`）。
   - 元凶是之前“显存换速度”把 `keptMipsMb` 设为 `1024` 并叠加 `LARP_RT_LARGE_BLOCKS=1`（256 KiB 大块页映射降低碎片整理灵活性）和 `LARP_RT_CARD_HEAP_MB=16`：75 秒测试只跑到 `12.8 GB` 掩盖了累积效应，长时间实玩后 `Textures` 池涨到 `4.17 GB` 直接顶满目标线。
 - **修正方案**（保留 `demand-zero=1` 与 `LARP_RT_FAST_TRACE=all`）：
-  - `keptMipsMb` / `LARP_KEPT_MIPS_MB`：`1024` -> `384`；
+  - `keptMipsMb` / `LARP_KEPT_MIPS_MB`：`1024` -> `512`（折中保留 2 倍原始纹理缓存，同时留出约 600 MB 峰值显存余量，避免 384 过度收缩或 1024 累积顶线）；
   - `LARP_RT_LARGE_BLOCKS`：`"1"` -> `"0"`（恢复 64 KiB 细粒度映射，减少碎片与压缩迁移搬不动的问题）；
   - `LARP_RT_CARD_HEAP_MB`：`"16"` -> `"8"`。
