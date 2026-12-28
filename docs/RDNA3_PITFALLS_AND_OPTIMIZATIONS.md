@@ -142,3 +142,28 @@
 
 - **重要测试方法经验（记录防误判）**：`Bench3D` 自动镜头在不同时刻漂移到的街区绘制负载不同——轻场景稳定在 `~4,500` draws（对应平均帧 `37+`），重街道段在 `~6,150–6,550` draws（对应平均帧 `32.5–35.7`）。因此**对比两次基准必须核对同一时段的 `draws/frame`**，不能只看全程平均值就把场景负载变化误当成代码退化。
 - **最终保留配置**：`LARP_RT_SCOPED_BARRIERS="1"`（与 `=0` 在同负载重街区帧率一致，但平均帧略高、开局卡顿更少），其余 `keptMipsMb=512`、`inflight=2`、`LARP_OPT_RT_KEPT_PLACE=1`、`LARP_RT_REHYDRATE_FAST_BUILD=1` 保持不变。
+
+## 九、2026-12-28 画质档位降 High 踩坑与真正生效的配置路径
+
+### 1. 三个隐蔽坑（极易让人误以为已降画质）
+1. **`launcher-config.json` 里的 `graphicsPreset` / `graphicsOverride` 是无人读取的死字段**：`vodka.exe` 与 `vodka-launcher.exe` 的代码/字符串中均不存在 `graphicsPreset` 或 `graphics_override`。只改这两个 JSON 字段，画质完全不会变。
+2. **游戏真正读取的 `settings.ini` 路径是 `launcher-config.json` 里 `paths.dataDir` 指向的目录**：
+   - 当前 `dataDir` 是 `D:\GTA6-PC\larp-amd\data`，因此实际生效文件是 `D:\GTA6-PC\larp-amd\data\7952987A\settings.ini`（不是 `D:\GTA6-PC\vodka-rdna\data\...`）。
+   - 由 `larp-hle::settings` 解析，合法键列表在 `crates/larp-game/src/settings.rs` 的 `SETTINGS` 常量；软光追/光照/LOD 等细项位于 `[untested]` 节，`draw_scale` / `crowd_density` / `traffic_density` / `upscaler_mode` 位于 `[picture]` 节。
+3. **游戏原生默认是“主机自定义档”，不是全 Ultra，且含 Special `4` 超档字段**：
+   - 实测 `the title's first settings apply` 打印出的原生默认值：`rt_directional_shadows=low`、`rt_local_shadows=low`、`reflection_quality=low`、`global_illumination_quality=medium`、`lighting_quality=medium`、`tree_quality=medium`；而 **`volumetrics_quality` 和 `water_quality` 原生默认值是 `4`（枚举 Custom=4 / Special=5，超出 `ultra=3`）**！
+   - 因此盲目把所有项设成 `high`（如 `r56`）反而会把原生的 `low` 光追/反射和 `medium` 光照拉高，导致 `card_mb` 多占 ~0.6 GB、1% Low 从 `27.41` 掉到 `25.82`。
+   - 另外，`LARP_UPSCALER_SCALE` **环境变量**只接受纯数字比例（`0.33..=1.0`，如 `"0.58"`），写 `"balanced"` 会被拒绝并回退到 `settings.ini` 的 `upscaler_mode`；而 `settings.ini` 文本字段 `upscaler_mode` 接受 `quality` / `balanced` / `performance` 等名称。
+
+### 2. 最终生效的 High 档组合（`D:\GTA6-PC\larp-amd\data\7952987A\settings.ini`）
+- `[picture]`：`upscaler_mode = balanced`（2224x1248 -> 3840x2160）、`draw_scale = 80%`、`crowd_density = 75%`、`traffic_density = 75%`（`motion_blur = off` 保持关闭）。
+- `[untested]` 关键项：`volumetrics_quality=high`、`water_quality=high`（把 Special 4 拉回 high）、`volumetrics_lighting_quality=medium`、`bvh_quality=medium`、`rt_directional_shadows=low`、`rt_local_shadows=low`、`rt_dynamic_shadows=off`、`reflection_quality=low`、`global_illumination_quality=medium`、`shadow_long_shadows=off`、`shadow_particle_shadows=off`、`small_cull_threshold=2`、`lod_scale=0.75`、`grass_lod=0.75`、`vrs_enabled=on` 等。
+
+### 3. 隐藏桌面实测对比（75 秒）
+
+| 轮次 | 画质与超分 | 原生平均 FPS | 原生 1% Low | 平均 P99 帧间隔 | 最差 P99 | 显存占用 `card_mb` | 总卡顿次数 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `r53_round2_opt` | 原生自定义默认 + `quality`（2560x1440） | `34.10` | `27.41` | `36.5 ms` | `60.9 ms` | ~`10.88 GB` | `2` |
+| `r56`（错误的全 high） | 抬高原生 low 项 + `quality` | `33.95` | `25.82`（倒退） | `38.7 ms` | `72.4 ms` | ~`11.55 GB` | `3` |
+| `r57_high_true_quality` | 真 High 档 + `quality`（2560x1440） | `34.10` | `27.77` | `36.0 ms` | `47.4 ms` | ~`10.75 GB` | `2` |
+| **`r58_high_balanced_upscale`（定稿）** | **真 High 档 + `balanced`（2224x1248）** | **`35.74`** | **`29.98`（+9.4%）** | **`33.4 ms`** | **`38.0 ms`** | **`~10.28 GB`（-0.6 GB）** | **`1`（仅开局进世界 1 次）** |
