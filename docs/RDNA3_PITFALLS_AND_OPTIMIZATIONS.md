@@ -87,3 +87,37 @@
   - `keptMipsMb` / `LARP_KEPT_MIPS_MB`：`1024` -> `512`（折中保留 2 倍原始纹理缓存，同时留出约 600 MB 峰值显存余量，避免 384 过度收缩或 1024 累积顶线）；
   - `LARP_RT_LARGE_BLOCKS`：`"1"` -> `"0"`（恢复 64 KiB 细粒度映射，减少碎片与压缩迁移搬不动的问题）；
   - `LARP_RT_CARD_HEAP_MB`：`"16"` -> `"8"`。
+
+## 七、2026-12-28 下午 GPU/CPU 瓶颈深度排查与代码级重写（+15% 原生帧与 1% Low）
+
+### 1. 堵塞点定量诊断
+- **长时间实玩 `launcher.log`（`keptMipsMb=512`，130 个 3D 5 秒窗口，`draws` 均值 `6,688`）**：
+  - 原生平均 `25.22 fps`（`40.34 ms`），其中 `prep=6.36 ms`、`gpu_wait=21.26 ms`（P90 达 `32.7 ms`，主要是 `LARP_PRESENT_MAX_INFLIGHT=2` 命中 `relay_wait(10)` 在等显卡）、未计入帧间隔约 `12.7 ms`。
+  - 结论：重负载 3D 场景已是**显卡硬瓶颈（GPU-bound）**——CPU 侧提交准备与录制只花 ~19 ms 就完成，剩下 ~21 ms 在等 RX 7900 XT 跑完 1440p -> 4K Ultra + RT 的帧。显存侧 `card_mb` 最大 `14,422`、`moved` 最大 `216`、`level=0`，显存已不再是瓶颈。
+- **短测与提交准备拆解（`prof_audit` 基线 + `LARP_PREP_BREAKDOWN=1`）**：
+  - 基线（`prof_audit`）：`avg_base_fps=32.43`、`1%Low_base=25.66`、`avg_p99_ms=39.0`、稳态 P99 帧间隔约 `37–38 ms`。
+  - 修正 `LARP_PREP_BREAKDOWN` 原先误用 1 秒 `frames` 除以 5 秒累计值的 bug（新增 `PREP_BREAKDOWN_FRAMES` 计数器）后发现，旧计时把 5 秒各阶段总和除以 1 秒帧数导致放大 ~5 倍；修正后 3 秒级提交准备主要开销为 `Send` ~`0.95 ms`、`Preludes` ~`0.8 ms`、`Steps` ~`0.2 ms`。
+- **代码级根因（导致 GPU 管线频繁全排空与无效重复工作）**：
+  1. `barriers.rs::title_transition` 对任何旧式 `ResourceBarrier` 纹理状态切换都硬编码 `sync=[SYNC_ALL,SYNC_ALL], access=[ACCESS_COMMON,ACCESS_COMMON]`，迫使 RDNA3 每次切换 RT/DS/SRV/COPY 都排空全部 3D/Compute/Copy 阶段并全量刷缓存；此外连续重复的 `FULL` 屏障（`sync_wait` 0x420 和 `title_groups` 的 `[FULL]`）不做去重。
+  2. `host.rs` 三处高频路径（`record_prelude` 的 `Fills`、`readback_up_send`、`card_constants_at`）使用 `pResource=None` 的全局 UAV 屏障，在拷贝几 KB 常量或回读时让整个 GPU 上无关的 UAV 波次全部停摆。
+  3. `draw.rs` 对 `bound_mesh`（`LARP_GUARD_MESH_INDIRECT=1`）和 `bound_guarded`（`LARP_GUARD_RT_DISPATCH=1`）在同一个 `list_id` 和 `indirect_epoch` 内反复执行同一参数缓冲区的间接调用时，每次都重新跑一遍钳制 Compute Dispatch + 屏障 + PSO/Root 重绑。
+  4. `list/thin.rs` 等待翻译线程完成时无自旋直接进 `Condvar::wait_timeout(1ms)`，几十微秒即可完成的小块任务也触发内核睡眠/唤醒延迟。
+
+### 2. 落地的代码重写（未动 `crates/larp-shader/`，83,565 PSO 缓存完好）
+- `barriers.rs`：新增 `state_sync_access(state)`，精确映射 `RENDER_TARGET` / `UNORDERED_ACCESS` / `DEPTH_WRITE` / `DEPTH_READ` / `NON_PIXEL|PIXEL_SHADER_RESOURCE` / `COPY_DEST|SOURCE` / `RESOLVE` 的 `(sync, access)`；`COMMON` 与混合/未知状态安全回退 `(SYNC_ALL, ACCESS_COMMON)`；`title_transition` 接入该映射。
+- `host.rs` + `barriers.rs`：`HostList` 新增 `full_synced` 原子标记，`note_gpu_commands` 与非 `FULL` 屏障清除标记，`sync_wait` 和 `title_groups` 中的连续重复 `FULL` 屏障直接跳过。
+- `host.rs`：新增 `uav_barrier(&ID3D12Resource)`（借用指针 `transmute_copy`，与 `transition` 一致不泄漏 COM 引用），将 `record_prelude`（`Fills`）、`readback_up_send` 和 `card_constants_at`（屏障源 `shadow.buffer`）的全局 UAV 屏障改为**按资源去重的精确 UAV 屏障**。
+- `draw.rs`：新增 `ClampIndirectCache`（按 `list_id, epoch, kind, stride, max, arguments, count` 匹配），并在 `State::clear` / `mark_replay_needed` / epoch 变化时与 `rect_indirect_cache` 同步清空，避免同一 epoch 内重复发射钳制 Compute Dispatch 和 PSO 重绑。
+- `list/thin.rs`：进入 `Condvar::wait_timeout` 前先对 `target.done()` 做 48 次 `spin_loop()` 短自旋，消除微任务的线程切换开销。
+- `launcher-config.json`：新增 `LARP_OPT_RT_KEPT_PLACE="1"` 和 `LARP_RT_REHYDRATE_FAST_BUILD="1"`（重水合 BLAS 采用 `PREFER_FAST_BUILD` 减少流式构建尖峰；均为 `manifest.rs` 已收录的 runtime-only 开关，不触发 PSO 重编）；`LARP_PRESENT_MAX_INFLIGHT` 保持 `"2"`。
+
+### 3. 隐藏桌面 75 秒 A/B 对比结果
+
+| 测试轮次 | 关键变化 | 原生平均 FPS | 原生 1% Low | 平均中位帧时间 | 平均 P99 | 稳态 P99 帧间隔 | 显存 / 稳定性 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `prof_audit`（重写前基线） | 旧屏障 / 全局 UAV / 无钳制缓存 | `32.43` | `25.66` | `30.4 ms` | `39.0 ms` | `36.7 – 38.1 ms` | `card_mb` ~`10.7 GB`，`moved=0`，`level=0` |
+| `r50_gpu_opt_inflight2` | 全套重写 + `inflight=2` | **`37.26`（+14.9%）** | **`29.18`（+13.7%）** | `26.3 ms` | **`34.3 ms`** | **`29.8 – 30.2 ms`** | `card_mb` ~`10.7 GB`，`moved=0`，`level=0`，0 报错 |
+| `r51_gpu_opt_inflight3` | 全套重写 + `inflight=3` | `36.66`（+13.0%） | `29.04`（+13.2%） | `26.8 ms` | `34.4 ms` | `30.9 – 33.9 ms` | 同上，0 报错，但稳态略逊于 `inflight=2` |
+| `r52_final_verify`（最终部署版，源缓冲区 UAV 修正） | 全套重写 + `inflight=2`（后段绘制量涨至 `6,261–6,349` draws，+35%） | **`35.67`（+10.0%）** | **`28.4`（+10.7%）** | `27.4 ms` | **`35.2 ms`** | **`32.9 – 34.4 ms`** | `card_mb` ~`11.0 GB`，`moved=0`，`level=0`，3D 稳态 0 卡顿 |
+
+- **最终选定**：`LARP_PRESENT_MAX_INFLIGHT="2"`（稳态 P99 更低、帧间隔更平滑，且平均帧与 1% Low 均略胜 `inflight=3`）。所有卡顿均只出现在开局菜单切换（`draws=1` 或首次进 3D 的 `thin_wait` / `present`），3D 稳态 0 卡顿。

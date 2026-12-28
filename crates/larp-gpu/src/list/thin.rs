@@ -1018,15 +1018,25 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 rec.run_guarded();
                 continue;
             }
+            // Short spin before sleeping on the Condvar: micro-recordings
+            // finishing in tens of microseconds avoid a kernel context switch.
+            let target = &pending[0];
+            for _ in 0..48 {
+                if target.done() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
             // All remaining recordings are actively running on `larp-list-*`
             // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
             if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
+                let inner = held(&target.inner);
+                if !target.done() {
+                    target.waiters.fetch_add(1, AcqRel);
+                    let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+                    target.waiters.fetch_sub(1, Release);
+                    drop(res);
+                }
             }
         }
     }

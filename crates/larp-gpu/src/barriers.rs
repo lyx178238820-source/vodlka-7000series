@@ -308,6 +308,30 @@ pub(crate) fn state_layout(state: u32) -> u32 {
     }
 }
 
+/// Exact `(sync, access)` for a legacy `ResourceBarrier` state transition on a
+/// texture (`title_transition`), replacing blanket `SYNC_ALL` / `ACCESS_COMMON`
+/// so RDNA3 only drains the relevant stage and cache scope instead of the whole
+/// 3D+Compute+Copy pipeline. Only states whose layout access compatibility is
+/// provably exact are narrowed; mixed/unknown combinations fall back safely to
+/// `(SYNC_ALL, ACCESS_COMMON)`.
+pub(crate) fn state_sync_access(state: u32) -> (u32, u32) {
+    match crate::host::texture_state(state) {
+        0 => (SYNC_ALL, ACCESS_COMMON),
+        0x4 => (SYNC_RENDER_TARGET, 0x8), // ACCESS_RENDER_TARGET
+        0x8 => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        0x10 => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        0x20 => (SYNC_DEPTH_STENCIL, 0x40), // ACCESS_DEPTH_STENCIL_READ
+        0x40 => (SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+        0x80 => (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE),
+        0xc0 => (SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE),
+        0x400 => (SYNC_COPY, ACCESS_COPY_DEST),
+        0x800 => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        0x1000 => (0x400, 0x1000), // SYNC_RESOLVE, ACCESS_RESOLVE_DEST
+        0x2000 => (0x400, 0x2000), // SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
 /// Whether a texture in host layout `layout` may be used with `access`
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
@@ -1563,12 +1587,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.twins.is_empty() {
-                list.note_barriers(&read.kept, &read.textures);
+                if read.textures.is_empty() && read.kept == [FULL] && list.try_mark_full_synced() {
+                    // Already fully synchronized with nothing recorded since.
+                } else {
+                    list.clear_full_synced();
+                    list.note_barriers(&read.kept, &read.textures);
+                    list.bump_indirect_epoch();
+                    record(&list.list7, &read.kept, &read.textures);
+                }
             } else {
+                list.clear_full_synced();
                 list.note_gpu_barrier_work();
+                list.bump_indirect_epoch();
+                record(&list.list7, &read.kept, &read.textures);
             }
-            list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1593,9 +1625,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    let (bs, ba) = state_sync_access(before);
+    let (as_, aa) = state_sync_access(after);
     let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
+        sync: [bs, as_],
+        access: [ba, aa],
         layout: [state_layout(before), state_layout(after)],
         resource,
         sub: [subresource, 0, 0, 0, 0, 0],
@@ -1609,6 +1643,9 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    if list.try_mark_full_synced() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
@@ -2393,6 +2430,31 @@ mod tests {
     fn sync_all_is_never_combined_with_other_scopes() {
         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn state_sync_access_narrows_stages_and_stays_valid() {
+        assert_eq!(state_sync_access(0), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(state_sync_access(0x4), (SYNC_RENDER_TARGET, 0x8));
+        assert_eq!(state_sync_access(0x8), (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS));
+        assert_eq!(state_sync_access(0x10), (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE));
+        assert_eq!(state_sync_access(0x20), (SYNC_DEPTH_STENCIL, 0x40));
+        assert_eq!(state_sync_access(0x80), (SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(state_sync_access(0x400), (SYNC_COPY, ACCESS_COPY_DEST));
+        assert_eq!(state_sync_access(0x800), (SYNC_COPY, ACCESS_COPY_SOURCE));
+        for mixed in [0x4 | 0x10, 0x1, 0x2, 0x100, 0x100_0000, u32::MAX] {
+            assert_eq!(state_sync_access(mixed), (SYNC_ALL, ACCESS_COMMON));
+        }
+        for state in [0u32, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0xc0, 0x400, 0x800, 0x1000, 0x2000] {
+            let (sync, access) = state_sync_access(state);
+            let (l, a, s) = side(state_layout(state), access, sync, false);
+            assert_ne!(s, SYNC_NONE);
+            assert_ne!(a, ACCESS_NO_ACCESS);
+            assert!(s == SYNC_ALL || s & SYNC_ALL == 0);
+            if l == LAYOUT_COMMON {
+                assert_eq!(a, ACCESS_COMMON, "COMMON layout must carry COMMON access (state {state:#x})");
+            }
+        }
     }
 }
 

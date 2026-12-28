@@ -578,6 +578,9 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Cached clamped indirect argument buffer for `bound_mesh` / `bound_guarded`
+    /// on the current `(list_id, epoch, kind, stride, max, arguments, count)`.
+    clamp_indirect_cache: Option<ClampIndirectCache>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -620,6 +623,33 @@ struct RectIndirectCache {
 }
 // SAFETY: D3D12 resources are free-threaded COM objects.
 unsafe impl Send for RectIndirectCache {}
+
+/// Cached clamped indirect argument record for mesh / guarded RT dispatch on the current host list.
+struct ClampIndirectCache {
+    list_id: u64,
+    epoch: u64,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    arguments: u64,
+    count: Option<u64>,
+    buffer: ID3D12Resource,
+    offset: u64,
+}
+// SAFETY: D3D12 resources are free-threaded COM objects.
+unsafe impl Send for ClampIndirectCache {}
+
+impl ClampIndirectCache {
+    fn matches(&self, list_id: u64, epoch: u64, kind: u32, stride: u32, max: u32, arguments: u64, count: Option<u64>) -> bool {
+        self.list_id == list_id
+            && self.epoch == epoch
+            && self.kind == kind
+            && self.stride == stride
+            && self.max == max
+            && self.arguments == arguments
+            && self.count == count
+    }
+}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -2836,6 +2866,7 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            clamp_indirect_cache,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -2920,6 +2951,7 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *clamp_indirect_cache = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -3485,6 +3517,7 @@ impl State {
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
         self.rect_indirect_cache = None;
+        self.clamp_indirect_cache = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4870,6 +4903,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
+        self.clamp_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5738,6 +5772,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.rect_indirect_cache = None;
+        self.clamp_indirect_cache = None;
         if self.masked_out() {
             return;
         }
@@ -7912,40 +7947,87 @@ impl State {
                 && crate::indirect::guard_enabled()
                 && p.stages.first().is_some_and(|s| crate::indirect::guarded(s.shader.hash.as_str()))
             {
-                // Bound RT lighting records before ExecuteIndirect. Rebind the
-                // original compute root and pipeline after the clamp pass.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                ran_compute = true;
-                crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
-                    .map(|(b, o)| {
+                let list_id = list.id();
+                let epoch = list.indirect_epoch();
+                if let Some(c) = self
+                    .clamp_indirect_cache
+                    .as_ref()
+                    .filter(|c| c.matches(list_id, epoch, kind, stride, max, arguments, count))
+                {
+                    Some((Some(c.buffer.clone()), c.offset, kind, stride))
+                } else {
+                    // Bound RT lighting records before ExecuteIndirect. Rebind the
+                    // original compute root and pipeline after the clamp pass.
+                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    let res = crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg);
+                    if res.is_some() {
+                        ran_compute = true;
+                    }
+                    res.map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
+                        self.clamp_indirect_cache = Some(ClampIndirectCache {
+                            list_id,
+                            epoch,
+                            kind,
+                            stride,
+                            max,
+                            arguments,
+                            count,
+                            buffer: b.clone(),
+                            offset: o,
+                        });
                         (Some(b), o, kind, stride)
                     })
+                }
             } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
-                // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
-                // (`crate::indirect::bound_mesh`). Where the clamp cannot run
-                // (layout, no budget), the records run as the title made them,
-                // as without the switch.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                ran_compute = true;
-                match crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max, count_arg) {
-                    Some((b, o)) => {
-                        static LOGGED: std::sync::Once = std::sync::Once::new();
-                        LOGGED.call_once(|| tracing::info!("indirect mesh guard recorded (LARP_GUARD_MESH_INDIRECT=1)"));
-                        Some((Some(b), o, kind, stride))
+                let list_id = list.id();
+                let epoch = list.indirect_epoch();
+                if let Some(c) = self
+                    .clamp_indirect_cache
+                    .as_ref()
+                    .filter(|c| c.matches(list_id, epoch, kind, stride, max, arguments, count))
+                {
+                    Some((Some(c.buffer.clone()), c.offset, kind, stride))
+                } else {
+                    // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
+                    // (`crate::indirect::bound_mesh`). Where the clamp cannot run
+                    // (layout, no budget), the records run as the title made them,
+                    // as without the switch.
+                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    let res = crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max, count_arg);
+                    if res.is_some() {
+                        ran_compute = true;
                     }
-                    None => {
-                        static SAID: std::sync::Once = std::sync::Once::new();
-                        SAID.call_once(|| {
-                            tracing::warn!(
+                    match res {
+                        Some((b, o)) => {
+                            static LOGGED: std::sync::Once = std::sync::Once::new();
+                            LOGGED.call_once(|| tracing::info!("indirect mesh guard recorded (LARP_GUARD_MESH_INDIRECT=1)"));
+                            self.clamp_indirect_cache = Some(ClampIndirectCache {
+                                list_id,
+                                epoch,
+                                kind,
                                 stride,
                                 max,
-                                "indirect mesh guard: a record set could not be clamped; it runs as the title made it \
-                                 (said once)"
-                            )
-                        });
-                        Some((None, offset, kind, stride))
+                                arguments,
+                                count,
+                                buffer: b.clone(),
+                                offset: o,
+                            });
+                            Some((Some(b), o, kind, stride))
+                        }
+                        None => {
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                tracing::warn!(
+                                    stride,
+                                    max,
+                                    "indirect mesh guard: a record set could not be clamped; it runs as the title made it \
+                                     (said once)"
+                                )
+                            });
+                            Some((None, offset, kind, stride))
+                        }
                     }
                 }
             } else {
@@ -8005,6 +8087,7 @@ impl State {
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
+        self.clamp_indirect_cache = None;
         }
         list.note_gpu_work();
         // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
@@ -9127,5 +9210,6 @@ mod lasts_tests {
         state.set_heaps(&[]);
         assert_eq!(state.heaps, [0, 0]);
         assert_eq!(state.heap_tables, [(0, [0, 0], 0); 2]);
+        assert!(state.clamp_indirect_cache.is_none());
     }
 }

@@ -1780,6 +1780,7 @@ const PREP_BREAKDOWN_SLOTS: usize = 7;
 /// 顺序：AskOnce、Steps、Preludes、Snapshots、Send、CardBefore、Execute。
 static PREP_BREAKDOWN_US: [std::sync::atomic::AtomicU64; PREP_BREAKDOWN_SLOTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PREP_BREAKDOWN_SLOTS];
+static PREP_BREAKDOWN_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 提交准备阶段切换计时器（仅在 `LARP_PREP_BREAKDOWN=1` 时构造）。
 struct PrepBreakdown {
@@ -2512,6 +2513,9 @@ pub(crate) struct HostList {
     /// recorded since the list opened. Empty / state-only lists are skipped
     /// at `ExecuteCommandLists` (`Host::submit`).
     gpu_work: std::sync::atomic::AtomicU8,
+    /// True when the last GPU operation recorded on this list left a `FULL`
+    /// (`SYNC_ALL` / `ACCESS_COMMON`) barrier in effect with no intervening work.
+    full_synced: std::sync::atomic::AtomicBool,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
     synced_twin: Mutex<Option<TwinSync>>,
@@ -7606,6 +7610,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
+                full_synced: std::sync::atomic::AtomicBool::new(false),
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
@@ -7763,6 +7768,8 @@ impl Host {
                     // their sources once and transition each scratch buffer
                     // once, after all its copies.
                     let mut chunks: FastSet<usize> = FastSet::default();
+                    let mut uav_seen: FastSet<usize> = FastSet::default();
+                    let mut uav_res: Vec<&ID3D12Resource> = Vec::new();
                     let mut read = Vec::new();
                     // SAFETY: the title lists keep the source and scratch
                     // buffers alive through the submission.
@@ -7780,10 +7787,15 @@ impl Host {
                         } else {
                             D3D12_RESOURCE_STATE_GENERIC_READ
                         };
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
+                        for (_, _, shadow, _, _) in &fills {
+                            if uav_seen.insert(shadow.buffer.as_raw() as usize) {
+                                uav_res.push(&shadow.buffer);
+                            }
+                        }
+                        if !uav_res.is_empty() {
+                            let uavs: Vec<D3D12_RESOURCE_BARRIER> = uav_res.iter().map(|r| uav_barrier(r)).collect();
+                            list.ResourceBarrier(&uavs);
+                        }
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -7884,11 +7896,19 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What shaders of submissions before wrote to these destinations, first
+                // (per-resource UAV barriers so unrelated GPU UAV work is not stalled).
+                {
+                    let mut seen: FastSet<usize> = FastSet::default();
+                    let mut res: Vec<&ID3D12Resource> = Vec::new();
+                    for send in &owned {
+                        if seen.insert(send.copy.buffer.as_raw() as usize) {
+                            res.push(&send.copy.buffer);
+                        }
+                    }
+                    let uavs: Vec<D3D12_RESOURCE_BARRIER> = res.iter().map(|r| uav_barrier(r)).collect();
+                    list.ResourceBarrier(&uavs);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
@@ -12395,6 +12415,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+        self.full_synced.store(false, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
             *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -12487,6 +12508,7 @@ impl HostList {
     /// Only known read-only work can retain a synchronized depth region.
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        self.full_synced.store(false, Ordering::Relaxed);
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {
@@ -12497,6 +12519,17 @@ impl HostList {
     /// A synchronization-only command recorded natively.
     pub(crate) fn note_gpu_barrier_work(&self) {
         self.note_gpu_commands(|| true);
+    }
+
+    /// Returns `true` if a `FULL` barrier already governs everything recorded
+    /// since (so a redundant consecutive `FULL` barrier may be skipped), and
+    /// marks `full_synced` otherwise.
+    pub(crate) fn try_mark_full_synced(&self) -> bool {
+        self.full_synced.swap(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn clear_full_synced(&self) {
+        self.full_synced.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn invalidate_twin_contents(&self) {
@@ -13122,11 +13155,9 @@ impl HostList {
             if at != 0 {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            // What shaders of this list wrote to the source shadow buffer before, first
+            // (scoped to the source buffer so unrelated GPU UAV work continues).
+            self.list.ResourceBarrier(&[uav_barrier(&shadow.buffer)]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -15226,6 +15257,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        if prep_breakdown_enabled() {
+            PREP_BREAKDOWN_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -15518,9 +15552,10 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             if prep_breakdown_enabled() {
+                let pf = PREP_BREAKDOWN_FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
                 let us = PREP_BREAKDOWN_US
                     .each_ref()
-                    .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+                    .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e3 / pf);
                 tracing::info!(
                     "prep breakdown per frame (ms): AskOnce {:.2}, Steps {:.2}, Preludes {:.2}, Snapshots {:.2}, \
                      Send {:.2}, CardBefore {:.2}, Execute {:.2}",
@@ -16823,6 +16858,19 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(
