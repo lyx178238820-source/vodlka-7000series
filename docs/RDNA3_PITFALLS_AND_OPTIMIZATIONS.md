@@ -244,3 +244,19 @@
 | `r62_both_off` | 0 | 0 | `31.95` | `25.45` | `39.3 ms` | `0` / `0` |
 
 - **结论**：在存在 ROCm 抢卡负载的对照中，`LARP_VRS=1` 相比 `both_off` 并未带来正收益（`-0.44 fps`），且游戏发来的 combiners 全为 `[0, 0]`（`PASSTHROUGH`）导致即便绑定 SRI 也难以充分发挥。因此 **`LARP_VRS` 设为默认关闭（`0`）的保留特性**；待 ROCm 转录完全结束、GPU 空闲后如需复测，只需在 `launcher-config.json` 的 `customEnv` 中加入 `"LARP_VRS": "1"` 即可免重编译开启。`LARP_CREATE_NOT_ZEROED=1` 保留默认开启。
+
+### 4. 停止后台转录后的干净 GPU 复测结论（2026-12-28 23:28–23:36）
+- 用户授权停止转录守护与推理进程（`transcribe_srt.py`、`_audio_child_native.py`、`_asr_prefetch_watchdog.py` 等全部清零）后，在同一部署二进制（`28,578,304 B`）上跑干净隐藏桌面 75 秒基准（下表统一取入世界后 `draws >= 4,500` 的稳定 3D 切片，避免加载过渡的 `draws=1–112` 帧污染统计）：
+
+| 轮次 | `LARP_VRS` | `LARP_CREATE_NOT_ZEROED` | 稳定切片 draws | 平均 FPS | 平均帧时 | 平均 `prep` | 平均 P99 | 1% Low (`1000/P99`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `r65_idle_both_off` | 0 | 0 | `5,730` | `32.25` | `31.07 ms` | `3.55 ms` | `37.44 ms` | `26.71` |
+| `r63_idle_nz_on_vrs_off` | 0 | 1 | `5,857` | `30.96` | `32.43 ms` | `3.75 ms` | `38.90 ms` | `25.71` |
+| **`r64_idle_vrs_on_elided`** | **1** | **1** | `5,657` | **`33.18`** | **`30.22 ms`** | **`3.41 ms`** | **`36.23 ms`** | **`27.60`** |
+| `r66_idle_vrs_on_nz_off` | 1 | 0 | `5,607` | `33.29` | `30.21 ms` | `3.46 ms` | `34.5–35.7 ms`（稳态尾段） | `26.17`（受单次过渡 65.7 ms 尖峰影响） |
+
+- **最终生效结论**：
+  1. **VRS Tier 2 确实有效**：同干净 GPU 负载下，`LARP_VRS=1` 相比 `VRS=0` 将平均帧从 `32.25` 提升到 `33.18–33.29`（约 `+1.0 fps`），`prep` 更低、稳态帧时从 `31.1 ms` 压到 `30.2 ms`、稳态 P99 从 `37.4 ms` 压到 `36.2 ms`（`r64` 的 1% Low 达 `27.60`）。生效的关键改进是 **`host_vrs_dirty` 默认 1x1 冗余调用消除**（未设粗粒度的列表不再空发 `RSSetShadingRate`）。
+  2. **`CREATE_NOT_ZEROED` 在 `heaps.rs` 高频循环池堆上未见正收益**：在 `VRS=0` 对照组中，`NZ=1`（`r63` `30.96 fps`）反而略低于 `NZ=0`（`r65` `32.25 fps`），因此代码中保留 `LARP_CREATE_NOT_ZEROED` 开关与清零回退能力，但在 `launcher-config.json` 中显式设为 `"0"` 关闭以规避潜在开销。
+  3. **已在 `D:\GTA6-PC\vodka-rdna\launcher-config.json` 的 `launch.customEnv` 中持久化**：
+     `"LARP_VRS": "1"`、`"LARP_CREATE_NOT_ZEROED": "0"`（用户游戏即时生效，无需重编译二进制）。
