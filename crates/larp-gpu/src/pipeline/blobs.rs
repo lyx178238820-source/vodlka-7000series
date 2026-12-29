@@ -1225,6 +1225,15 @@ pub(crate) fn end() {
     say("the end");
 }
 
+fn hit_rate_pct(loaded: u64, made: u64) -> f64 {
+    let total = loaded.saturating_add(made);
+    if total == 0 {
+        100.0
+    } else {
+        (loaded as f64 * 100.0) / (total as f64)
+    }
+}
+
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
 fn say(at: &str) {
@@ -1234,45 +1243,34 @@ fn say(at: &str) {
         let codes: Vec<String> = refused.iter().map(|(code, n)| format!("{n} with {:#x}", *code as u32)).collect();
         if codes.is_empty() { "0".to_owned() } else { format!("{n} ({})", codes.join(", ")) }
     };
-    let by_kind = |timed: &[Timed; 3]| {
-        KINDS.iter().zip(timed).map(|(kind, t)| format!("{kind} {}", t.text())).collect::<Vec<_>>().join("; ")
-    };
-    let blob_mb = KINDS
-        .iter()
-        .zip(&COUNTS.blob_bytes)
-        .map(|(kind, b)| format!("{kind} {:.0}", b.load(Relaxed) as f64 / 1e6))
-        .collect::<Vec<_>>()
-        .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
-        at,
-        loaded_with_blob = loaded,
-        made_without = made,
-        no_entry = COUNTS.absent.load(Relaxed),
-        damaged = COUNTS.damaged.load(Relaxed),
-        refused = %refused,
-        written = COUNTS.written.load(Relaxed),
-        written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
-        write_failed = COUNTS.write_failed.load(Relaxed),
-        no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
-        queue_now = COUNTS.queue.load(Relaxed),
-        queue_peak = COUNTS.queue_peak.load(Relaxed),
-        queue_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
-        not_kept_no_room = COUNTS.no_room.load(Relaxed),
-        waits_for_room = %COUNTS.room_wait.text(),
-        writes = %COUNTS.write.text(),
-        get_cached_blob = %COUNTS.get_blob.text(),
-        reads = %COUNTS.read.text(),
-        create_with_blob = %by_kind(&COUNTS.with_blob),
-        create_without = %by_kind(&COUNTS.without),
-        blob_mb = %blob_mb,
-        "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
-         on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most (entries and MB), blobs not kept for want of room in it, \
-         and the times: waits for room, writes, GetCachedBlob, reads, creation with a blob and without by kind, \
-         and the MB of the blobs created with by kind"
-    );
+    let hit_rate = format!("{:.1}%", hit_rate_pct(loaded, made));
+    if at == "the end" || loaded + made > 0 {
+        tracing::info!(
+            at,
+            loaded_with_blob = loaded,
+            made_without = made,
+            hit_rate = %hit_rate,
+            no_entry = COUNTS.absent.load(Relaxed),
+            damaged = COUNTS.damaged.load(Relaxed),
+            refused = %refused,
+            written = COUNTS.written.load(Relaxed),
+            written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
+            queue_now = COUNTS.queue.load(Relaxed),
+            queue_peak = COUNTS.queue_peak.load(Relaxed),
+            queue_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
+            "pipeline blobs summary: loaded with blob vs made without, hit rate, damaged/refused, and disk writes"
+        );
+    } else {
+        tracing::debug!(
+            at,
+            loaded_with_blob = loaded,
+            made_without = made,
+            hit_rate = %hit_rate,
+            "pipeline blobs summary: no pipelines created yet"
+        );
+    }
 }
 
 /// The diagnostics report's line (`copystat`).
@@ -1284,6 +1282,14 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_rate_handles_zero_and_mixed_counts() {
+        assert_eq!(hit_rate_pct(0, 0), 100.0);
+        assert_eq!(hit_rate_pct(10, 0), 100.0);
+        assert_eq!(hit_rate_pct(0, 10), 0.0);
+        assert!((hit_rate_pct(3, 1) - 75.0).abs() < 0.01);
+    }
 
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {

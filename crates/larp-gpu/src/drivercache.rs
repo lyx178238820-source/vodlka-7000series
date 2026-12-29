@@ -1,4 +1,4 @@
-//! Trims cold NVIDIA DXCache mappings from the Windows working set.
+//! Trims cold NVIDIA DXCache and AMD DxCache/DxcCache mappings from the Windows working set.
 
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -8,12 +8,13 @@ const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
 
-/// Parses `LARP_DRIVER_CACHE_TRIM`; defaults on for NVIDIA GPUs only so
-/// non-NVIDIA hosts skip the `VirtualQuery` address-space scan.
-fn parse_switch(raw: Option<&str>, is_nvidia: bool) -> Option<(u64, bool)> {
+/// Parses `LARP_DRIVER_CACHE_TRIM`; defaults on so AMD `DxcCache`/`DxCache`
+/// and NVIDIA `DXCache` cold views are trimmed (explicit `"0"`/`"off"` disables).
+fn parse_switch(raw: Option<&str>, _is_supported: bool) -> Option<(u64, bool)> {
     match raw {
-        None => is_nvidia.then_some((60, true)),
+        None => Some((60, true)),
         Some(v) => match v.trim() {
+            "0" | "off" | "false" | "no" => None,
             "report" => Some((60, false)),
             "1" => Some((60, true)),
             s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),
@@ -24,13 +25,17 @@ fn parse_switch(raw: Option<&str>, is_nvidia: bool) -> Option<(u64, bool)> {
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
     let raw = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
-    parse_switch(raw.as_deref(), larp_shader::emit::host_nvidia())
+    parse_switch(raw.as_deref(), true)
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
-/// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
+/// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`,
+/// `...\AMD\DxcCache\x.parc`, or `...\AMD\DxCache\x.parc`).
 fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+    let lower = path.to_ascii_lowercase();
+    lower.contains("\\nvidia\\dxcache\\")
+        || lower.contains("\\amd\\dxccache\\")
+        || lower.contains("\\amd\\dxcache\\")
 }
 
 /// Called from periodic host maintenance. Scans and trims on its own worker.
@@ -335,20 +340,27 @@ mod tests {
         assert!(is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph"
         ));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\AMD\DxcCache\c221b94b.0.parc"
+        ));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\AMD\DxCache\a1b2c3d4.parc"
+        ));
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
     }
 
     #[test]
-    fn parse_switch_gates_default_on_nvidia_and_honors_explicit_env() {
+    fn parse_switch_defaults_on_for_nvidia_and_amd_and_honors_explicit_env() {
         assert_eq!(parse_switch(None, true), Some((60, true)));
-        assert_eq!(parse_switch(None, false), None);
+        assert_eq!(parse_switch(None, false), Some((60, true)));
         assert_eq!(parse_switch(Some("report"), false), Some((60, false)));
         assert_eq!(parse_switch(Some("1"), false), Some((60, true)));
         assert_eq!(parse_switch(Some("30"), false), Some((30, true)));
         assert_eq!(parse_switch(Some("0"), true), None);
         assert_eq!(parse_switch(Some("off"), true), None);
+        assert_eq!(parse_switch(Some("false"), true), None);
         assert_eq!(parse_switch(Some("1"), true), Some((60, true)));
     }
 }
