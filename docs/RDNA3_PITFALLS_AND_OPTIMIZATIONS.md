@@ -8,6 +8,7 @@
 - **XeFG 4x 菜单返回突发显存**：Streamline 在菜单/切场景恢复时会瞬间分配 `global + 210 MB` 以及 Volatile Depth/MV 克隆，瞬时增量约 **0.75–0.9 GB**。
 - **9.9 FPS WDDM 换页悬崖**：当层内 `card_mb` 超过 **14.8 GB** 且叠加 XeFG 菜单返回突发时，D3D12 堆跨过 WDDM 预算导致纹理换页到系统内存，画面锁死在 9.9 FPS。因此 **`LARP_CARD_BUDGET_MB` 固定 `15200`（目标 `target_mb=14725`），稳态 `card_mb` 保持在 `11.8–14.3 GB`**。
 - 代码里严禁对 placed resource（`CreatePlacedResource` / D3D12MA 切片纹理）调用 `SetResidencyPriority`，否则跨阈值触发 `DXGI_ERROR_INVALID_CALL (0x887A0001)`。
+- **刚进游戏预热期 1% Low 偏低属正常现象**：每次刚进世界、读档或从菜单切回 3D 后的最初 **10–30 秒**，游戏集中流式加载几何体/纹理、首批命令列表录制及 XeFG 插帧节奏重建会导致 1% Low 暂时偏低/波动（日志表现为偶发 `thin_wait_ms` 或首次 `Present` 尖峰），等待半分钟左右预热完成即恢复平稳。评估本分支 1% Low 表现必须以预热后的长局数据为准。
 
 ## 二、已踩过的坑与根治方案（逐项溯源）
 

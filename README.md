@@ -36,6 +36,8 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
 
 **VRAM safety notes:** Although RX 7900 XT has 20 GB of physical VRAM, Windows WDDM reports a ~16.5 GB DXGI budget. Crossing `card_mb` ~14.8 GB followed by XeFG's menu-return VRAM spike (~0.75–0.9 GB) triggers WDDM paging and drops framerate to ~9.9 fps. Keeping `LARP_CARD_BUDGET_MB=15200` (target ~14,725 MB) and `keptMipsMb=512` holds steady-state `card_mb` around **12.0–13.8 GB** with zero paging (`level=0`, `moved=0` on the longest runs).
 
+**Initial world-entry warm-up (temporary low 1% Low):** Right after loading a save, entering the 3D world for the first time, or resuming from a menu, expect **the first ~10–30 seconds** to show lower and noisier **1% Low** framerates. During this warm-up window the engine streams in street geometry and high-resolution textures, submits newly recorded command lists for the first time, and the external frame generator (OptiScaler / XeFG 4x) re-establishes its pacing state. **Give it a short settling period (~30 seconds)** and 1% Low / frame-to-frame consistency will return to the steady-state levels shown above. Always judge 1% Low regressions from post-warm-up long sessions rather than the first few seconds after entering the world.
+
 ---
 
 ## What Changed vs. Upstream `vodka-rdna v1.33`
