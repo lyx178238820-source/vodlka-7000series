@@ -403,16 +403,28 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
-    {
-        child.env("LARP_MFG_UNLOCKER", mfg);
-        // VODKA already configures the unlocker: keep its first-launch menu closed.
-        let ini = root.join(MFG_UI_INI);
-        let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
-            if let Err(error) = fs::write(&ini, seen) {
-                eprintln!("could not write {}: {error}", ini.display());
+    } else {
+        // Keep GUI frame generation default-off so external stacks (OptiScaler / dlssg-to-xefg)
+        // can build frame generation cleanly without double FG.
+        match saved_settings.get("frame_generation").map(String::as_str) {
+            Some("2x") | Some("3x") | Some("4x") => {}
+            _ => {
+                child.env("LARP_FRAME_GENERATION", "off");
+            }
+        }
+    }
+    if xess_fg_mult.is_none() {
+        if let Some(mfg) =
+            resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+        {
+            child.env("LARP_MFG_UNLOCKER", mfg);
+            // VODKA already configures the unlocker: keep its first-launch menu closed.
+            let ini = root.join(MFG_UI_INI);
+            let text = fs::read_to_string(&ini).unwrap_or_default();
+            if let Some(seen) = mfg_menu_marked_seen(&text) {
+                if let Err(error) = fs::write(&ini, seen) {
+                    eprintln!("could not write {}: {error}", ini.display());
+                }
             }
         }
     }

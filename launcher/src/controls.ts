@@ -492,7 +492,7 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
+  frame_generation: 'Default Off. On RX 7000 (RDNA 3), build frame generation via OptiScaler (OptiScaler + dlssg-to-xefg) — do not enable Frame Generation in this GUI.',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   anti_lag: 'AMD Anti-Lag 2: reduces input latency on Radeon cards (Adrenalin 24.x or newer). On by default.',

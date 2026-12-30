@@ -1213,7 +1213,7 @@ function renderQuickGraphicsInner(): string {
           ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
           : !fgOff && gen === 'fsr'
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : 'Inserts generated frames between rendered ones.',
+            : t('Default Off. Build frame generation via OptiScaler (e.g. dlssg-to-xefg) — do not enable GUI frame generation.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1562,7 +1562,7 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>Recommended for AMD:</strong> <strong>FSR Ultra Quality</strong> with sharpening 0.3, a <strong>60 fps</strong> cap (the game's own is 30), frame generation off. FSR 2× frame generation can be turned on afterwards; on some cards it costs more than it gives.
+            <strong>Recommended for AMD:</strong> <strong>FSR Ultra Quality</strong> with sharpening 0.3, a <strong>60 fps</strong> cap (the game's own is 30), and <strong>Frame Generation Off</strong> in this GUI. Build frame generation via <strong>OptiScaler</strong> (OptiScaler + <code>dlssg-to-xefg</code>) — do not enable GUI frame generation.
           </p>
         </div>
         <div class="callout-actions">
