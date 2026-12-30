@@ -75,7 +75,7 @@ pub struct LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            console: "series-s".into(),
+            console: "series-x".into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
@@ -87,7 +87,7 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 6,
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,

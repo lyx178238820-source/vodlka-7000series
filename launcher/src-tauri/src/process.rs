@@ -413,6 +413,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             }
         }
     }
+    // play.ps1 parity: default 60 fps cap when frame_rate is not explicitly overridden.
+    match saved_settings.get("frame_rate").map(String::as_str) {
+        Some("default") | None => {
+            child.env("LARP_FRAME_RATE", "60");
+        }
+        _ => {}
+    }
     if xess_fg_mult.is_none() {
         if let Some(mfg) =
             resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?

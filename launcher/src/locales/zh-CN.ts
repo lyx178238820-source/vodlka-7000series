@@ -112,6 +112,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Found automatically when placed beside the launcher": "将文件放在启动器旁即可自动识别",
   "FPS cap": "帧率上限",
   "Frame generation": "帧生成",
+  "First-run setup: installing missing runtimes ({0})…": "首次启动准备：正在自动下载并校验缺失运行库（{0}）…",
+  "Runtimes ready. Starting game (first launch compiles shaders for 10–25 min; resumable if closed).": "运行库已就绪，正在启动游戏（首次启动需编译着色器约 10–25 分钟，中途关闭可续编）。",
   "Default Off. Build frame generation via OptiScaler (e.g. dlssg-to-xefg) — do not enable GUI frame generation.": "默认关闭。请通过 OptiScaler（如 dlssg-to-xefg）构建帧生成，不要开启 GUI 里的帧生成。",
   "Default Off. On RX 7000 (RDNA 3), build frame generation via OptiScaler (OptiScaler + dlssg-to-xefg) — do not enable Frame Generation in this GUI.": "默认关闭。RX 7000（RDNA 3）请通过 OptiScaler（搭配 dlssg-to-xefg）构建帧生成，不要开启 GUI 里的帧生成。",
   "Frame rate": "帧率",

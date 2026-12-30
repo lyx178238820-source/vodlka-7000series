@@ -3011,11 +3011,45 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
+
+    // Built-in play.ps1 flow: verify shaders, Agility D3D12 and FSR runtimes exist before Play.
+    if (kind === 'play' && config.paths.larpExe) {
+      const larpExe = config.paths.larpExe
+      if (!runtimesChecked) {
+        packages = await invoke<Package[]>('runtime_status', { larpExe })
+        runtimesChecked = true
+      }
+      const playRequired = new Set(['shaders', 'agility', 'fsr'])
+      const missingIds = packages
+        .filter(pkg => playRequired.has(pkg.id) && pkg.status === 'Missing')
+        .map(pkg => pkg.id)
+      if (missingIds.length > 0) {
+        runtimeBusy = true
+        updateChrome()
+        try {
+          for (const id of missingIds) {
+            runtimeProgress = { id, message: t('First-run setup: installing missing runtimes ({0})…', missingIds.join(', ')), bytes: 0, total: null }
+            setNotice(runtimeProgress.message)
+            updateChrome()
+            drawRuntimeProgress()
+            packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
+          }
+        } finally {
+          runtimeBusy = false
+          runtimeProgress = undefined
+          updateChrome()
+        }
+        setNotice(t('Runtimes ready. Starting game (first launch compiles shaders for 10–25 min; resumable if closed).'))
+      }
+    }
+
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
+    runtimeBusy = false
+    runtimeProgress = undefined
     starting = false
     updateChrome()
   }
