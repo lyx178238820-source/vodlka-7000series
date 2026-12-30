@@ -38,6 +38,8 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
 
 **Initial world-entry warm-up (temporary low 1% Low):** Right after loading a save, entering the 3D world for the first time, or resuming from a menu, expect **the first ~10–30 seconds** to show lower and noisier **1% Low** framerates. During this warm-up window the engine streams in street geometry and high-resolution textures, submits newly recorded command lists for the first time, and the external frame generator (OptiScaler / XeFG 4x) re-establishes its pacing state. **Give it a short settling period (~30 seconds)** and 1% Low / frame-to-frame consistency will return to the steady-state levels shown above. Always judge 1% Low regressions from post-warm-up long sessions rather than the first few seconds after entering the world.
 
+**Sanitized gameplay logs:** Curated raw telemetry lines (5-second FPS/draws/prep, frame-time `times between presents` percentiles, and `card memory summary` lines with `card_mb`, pool breakdowns, `moved`, and `level`) from the real long sessions behind the table above are archived in [`docs/logs/rx7900xt_4k_gameplay_sanitized.txt`](docs/logs/rx7900xt_4k_gameplay_sanitized.txt). All local paths, usernames, and third-party mod log lines have been stripped.
+
 ---
 
 ## What Changed vs. Upstream `vodka-rdna v1.33`
