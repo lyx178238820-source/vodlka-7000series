@@ -1,102 +1,178 @@
-# vodka-rdna
-
-[![Discord](https://img.shields.io/badge/Discord-加入-5865F2?logo=discord&logoColor=white)](https://discord.gg/UbvZsSkxz)
-[![QQ 群](https://img.shields.io/badge/QQ%20群-1137057759-12B7F5?logo=tencentqq&logoColor=white)](#社区)
+# vodlka-7000series
 
 [English](README.md) · **简体中文**
 
-让 [VODKA](https://github.com/skuza-oss/vodka) 能在 **AMD Radeon 显卡**上运行的分支。VODKA 是 skuza 基于 `larp`（Xbox Series 兼容层）做的高性能分支，只支持 NVIDIA：在 AMD 显卡上编译着色器时会崩溃。本分支修复了这个问题。它用**你自己的游戏副本**，在 Windows PC 上运行这款游戏的 Xbox Series 版本。
+面向 **AMD Radeon RX 7000 系列（RDNA 3，RX 7900 XT 深度实测）** 的 `vodka-rdna` 高性能兼容层优化分支。
 
-> **本仓库不包含任何游戏文件、游戏代码、游戏素材、存档、缓存或专有 SDK 文件。** 你需要自己的游戏副本。本项目与游戏的开发商和发行商无关，也与 VODKA 的作者无关。
+本仓库基于 `VGLALALA/vodka-rdna`（v1.33）与 `skuza-oss/vodka`、`LarpCity/larp` 分支演化而来，专注于在 RDNA 3 显卡上解决：
+1. 原版在 RX 7900 XT 上的 GPU 死锁（无 TDR 假死 / `0x887A0005` / `0x887A0006`）、高负载下 XeFG 4x 帧步调雪崩；
+2. WDDM 显存预算触顶导致的纹理换页（9.9 fps 悬崖）与长时间游玩后 1% Low 帧崩盘；
+3. 高 Draw 街区（8,000–11,000 draws/frame）下 CPU 录制争用、光追实例表二分查找与全局屏障停顿。
 
-## 当前状态
+> [!IMPORTANT]
+> - **开源协议与版权声明**：本仓库遵循上游 `GPL-3.0-or-later` 开源许可证（见 [LICENSE](LICENSE)）。
+> - **不包含任何受版权保护的游戏内容**：本仓库不含游戏本体、游戏代码/资产、存档、着色器缓存（PSO/`.larp-cache`）或任何专有 SDK 二进制文件（OptiScaler、dlssg-to-xefg、Streamline、DLSS、FidelityFX 等均不内置）。
+> - **完全剥离所有第三方游戏 Mod**：本项目**不包含**、也不捆绑任何第三方人物外观、剧情辅助、菜单或插件类 Mod（所有游戏侧插件与 Mod 目录均已完全剥离）。本项目仅包含底层的 Xbox Series -> Windows D3D12 兼容层源码与构建脚本。
 
-**早期版本，只在一张显卡上测试过。** 在 RX 7900 XTX（RDNA 3）上，游戏可以启动、编译完全部着色器、进入游戏世界并正确渲染，连续运行 7 分钟没有出错。
+---
 
-- 没有在其他显卡上测试。RX 6000 和 RX 9000 系列可能还需要更多修复。
-- 第一次启动时，世界刚出现、管线还在编译的那一刻，出现过一次显卡驱动重置（`0x887A0006`）。之后的启动都正常。如果你遇到，重新启动即可。
-- 发布包含 VODKA 的启动器（`vodka-launcher.exe`，只从本分支的发布页更新），也可以用 `play.ps1` 从命令行启动：见[快速开始](#快速开始)。
-- 基于 VODKA v0.6.1。
+## 目录
 
-## 快速开始
+- [实机长时间游戏帧率表现（非短测数据）](#实机长时间游戏帧率表现非短测数据)
+- [相比原版 `vodka-rdna v1.33` 的主要改动](#相比原版-vodka-rdna-v133-的主要改动)
+- [社区引用、PR 移植与致谢](#社区引用pr-移植与致谢)
+- [已验证踩坑记录（重要！）](#已验证踩坑记录重要)
+- [推荐配置参数](#推荐配置参数)
+- [从源码编译](#从源码编译)
 
-1. **下载**：在[发布页](https://github.com/VGLALALA/vodka-rdna/releases)下载最新的 `vodka-rdna-win64.zip`，解压到一个单独的文件夹，不要放进游戏文件夹。想校验下载，可以把 `Get-FileHash -Algorithm SHA256 .\vodka-rdna-win64.zip` 的结果和同一发布里的 `SHA256SUMS.txt` 对比。
-2. **更新 AMD 显卡驱动**（Adrenalin），如果驱动比较旧。
-3. **运行 `vodka-launcher.exe`**，选择游戏文件夹，让它下载运行时，然后点击 **Play**。请用 FSR，不要选 DLSS。或者用命令行：**在解压出的文件夹里打开 PowerShell**（按住 Shift 右键点击文件夹，选"在此处打开 PowerShell 窗口"），运行下面的命令，把路径换成你自己的游戏文件夹：
+---
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\play.ps1 -Game 'D:\Games\YourGameFolder'
-   ```
+## 实机长时间游戏帧率表现（非短测数据）
 
-   游戏文件夹就是包含 `game_scarlett_master.exe` 的那个文件夹。路径会被记住，以后只需运行 `.\play.ps1`。
-4. **第一次启动**
-   - 脚本会从 [VODKA 自己的 v0.6.1 发布](https://github.com/skuza-oss/vodka/releases/tag/v0.6.1) 下载 VODKA 的替换着色器，并从微软和 AMD 官方下载 Direct3D 12 运行时和 AMD FidelityFX（`get-runtimes.ps1`，每个文件都会核对固定的 SHA-256；启动器的“运行库”页面也一样）。本仓库和它的发布包里不含任何着色器。
-   - 然后游戏窗口打开，在开始界面编译着色器和管线。在 Ryzen 7 9800X3D 上大约 10 分钟，最长可能 25 分钟。在开始界面按 A（或回车）；编译完成后游戏会继续。
-   - 如果第一次启动时游戏自己关闭了，再运行一次 `play.ps1`。已经编译好的内容会保留，之后启动不到一分钟。
+> **数据来源声明**：以下所有数据均直接提取自本机真实游玩时的 `logs/launcher.log` 与 `logs/launcher.log.1`（每条 FPS 行代表连续 5 秒窗口的实测统计，帧间隔中位数 / P99 / 抖动来自 `times between presents over N frames`），**不使用自动化几十秒短测基准数据**。
 
-**`play.ps1` 的选项：**
+### 测试平台与公共环境
+- **显卡**：AMD Radeon RX 7900 XT（20 GB GDDR6，RDNA 3）
+- **处理器 / 内存**：AMD Ryzen 7 7800X3D（8 核 16 线程）/ 48 GB DDR5
+- **系统 / 驱动**：Windows 11 26200 / Adrenalin 显卡驱动 `32.0.32031.5009`
+- **输出与插帧**：输出分辨率 **`3840×2160`（4K）**，硬件光追开启（`LARP_RT=hardware`，`rt_directional_shadows=low` / `rt_local_shadows=low`），外部插帧栈为 **OptiScaler + `dlssg-to-xefg` `build-29`（XeFG 1.3.1，RDNA 3 硬件 WMMA 路径）4 倍插帧（4x）**，超分器为 Cyboman FSR 4 调优版。
+- **帧数说明**：
+  - **原生帧（Base FPS）**：游戏引擎实际渲染的逻辑帧率（不含插帧）。
+  - **4x 估算输出帧（Output FPS）**：开启 XeFG 4x 后显示器实际看到的近似帧率（约为原生 Base FPS 的 3.8–4.0 倍，实际输出由 `sl.dlss_g` / XeFG Present 统计）。
+  - **原生 1% Low（换算自 P99）**：按 5 秒窗口的帧间隔第 99 百分位（`P99 ms`）换算 `1000 / P99_ms`。
 
-| 选项 | 含义 |
-| --- | --- |
-| `-Console series-s` | Series S 模式：占用显存更少，适合 8 GB 显卡。默认 `series-x`。 |
-| `-Resolution 2560x1440` | 输出分辨率。默认用游戏自己的（Series X 为 4K）。 |
-| `-FrameRate 60` | 帧率上限。默认 60。 |
+| 场景与画质档位 | 超分模式（内部渲染分辨率） | 实玩时长 / 采样窗口 | 平均 Draws | 原生平均 FPS | 4x 估算输出 FPS | 中位帧时间 | 平均 P99（原生 1% Low） | 帧间 95% 抖动 | 峰值 `card_mb` / 换页情况 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **主机默认自定义档**（类 Ultra + RT，含原生 Special-4 水体/体积雾） | Quality（`2560×1440` -> `4K`） | **11.8 分钟**（142 个窗口） | 6,271 | **25.99 fps**（轻载 `29.66` / 重载 `22.89`） | ~`104 fps` | 37.4 ms | 51.8 ms（**19.31 fps**） | 8.4 ms | 14,422 MB（`moved=216`，`level=0`） |
+| **调优 High 档**（`volumetrics`/`water` 拉回 `high`、LOD/裁剪收紧，VRS 关） | Balanced（`2224×1248` -> `4K`） | **26.3 分钟**（316 个窗口） | 6,798 | **29.00 fps**（轻载 `33.90` / 重载 `26.80`） | ~`116 fps` | 34.9 ms | 48.6 ms（**20.58 fps**） | 9.0 ms | 13,775 MB（`moved=0`，`level=0`） |
+| **调优 High 档 + 全套死锁修复与屏障优化后**（DxcCache 裁剪已启用） | Balanced（`2224×1248` -> `4K`） | **40.0 分钟连续游玩**（480 个窗口） | 6,190 | **27.96 fps**（轻载 `31.19` / 重载 `25.55`） | ~`112 fps` | 36.1 ms | **46.2 ms（21.65 fps）** | **5.9 ms**（极稳） | 13,828 MB（`moved=0`，`level=0`） |
+| **同上调优 High 档 · 高密度重型街区 / 警匪追逐段**（峰值 10,890 draws/frame） | Balanced（`2224×1248` -> `4K`） | 连续 3.4 分钟重负载段（41 个窗口） | 8,788 | **24.58 fps**（重载均值 `23.79`） | ~`98 fps` | 41.3 ms | 53.2 ms（**18.80 fps**） | **5.8 ms** | 13,016 MB（`moved=0`，`level=0`） |
 
-超分辨率、帧生成等设置在游戏内 **F10** 菜单和 `settings.ini` 里。AMD 显卡请用 FSR；DLSS 相关选项需要 NVIDIA 显卡。启动器和 `play.ps1` 共用同一个位置：存档和设置在 `%APPDATA%\app.vglalala.vodka-rdna\data`（如果游戏 exe 旁边有 `data` 文件夹，则用那个），缓存在 `%APPDATA%\app.vglalala.vodka-rdna\cache`。
+**补充说明：**
+1. **为什么 40 分钟连续游玩的 P99 和抖动最好？** 因为这一局开启了我们最新的 `scene_surge_spike` 陡增预排空、精确窄同步屏障、DxcCache 工作集裁剪（`redline a8668af`）与批量化屏障/`RwLock` 优化。95% 帧间变化只有 `5.9 ms`，没有开 VRS 时的 `11.1 ms` 抖动尖峰。
+2. **显存安全线**：RX 7900 XT 物理显存 20 GB，但在 Windows WDDM 下的 DXGI 可用显存预算仅约 **16.5 GB**。一旦层内 `card_mb` 逼近 `14,800 MB` 再叠加 XeFG 切回游戏时的突发显存分配（约 `0.75–0.9 GB`），就会触发 WDDM 换页掉到 9.9 fps。本分支默认将 `LARP_CARD_BUDGET_MB` 固定在 `15200`（目标线 `14,725 MB`），长局稳态 `card_mb` 保持在 `12.0–13.8 GB`，全程 `level=0`（0 显存压力降级）。
 
-**遇到问题**：请到 [Issues](https://github.com/VGLALALA/vodka-rdna/issues) 反馈，附上显卡型号、驱动版本和该 `data` 文件夹里游戏目录下的 `crashes.log`。
+---
 
-## 社区
+## 相比原版 `vodka-rdna v1.33` 的主要改动
 
-- Discord：[discord.gg/UbvZsSkxz](https://discord.gg/UbvZsSkxz)
-- QQ 群：**1137057759**
+以下为在本仓库提交历史中落地的工作。我们严格区分**本项目自主重写/原创工作**与**社区 PR / 兄弟分支引用移植**。
 
-## AMD 上的性能
+### 一、本项目自主重写与原创优化（自研工作）
+1. **RDNA 3 D3D12 屏障与 UAV 精确化重写**（提交 `c55bb0b`, `e552d1a`, `b4d7669`）
+   - 原版 `title_transition` 对所有旧式纹理状态切换硬编码 `SYNC_ALL / ACCESS_COMMON`，迫使 GPU 每次切换 RT/DS/SRV/COPY 都排空全部管线阶段并刷全缓存。
+   - 新增 `state_sync_access` 与 `layout_sync_access` 精确映射各资源状态的 `(sync, access)`（混合/未知状态安全回退 `COMMON`）；将 `Prelude` 填充、回读上传、常量池写入与 RT 尺寸压缩回写处的全局 `pResource=None` UAV 屏障改为**逐资源精确 UAV 屏障**；所有临时屏障数组改用 `thread_local!` 零堆分配复用。
+2. **光追 `INSTANCES` 实例表 O(1) GPU 哈希表与顶点向量化重写**（提交 `93ff716`）
+   - 原版 TLAS 构建前的 `INSTANCES` 与 `INSTANCES_PTLAS` 计算着色器要在存活 BLAS 表里做 `O(log N)` 二分查找（数千 BLAS 时产生大量随机显存访问）。
+   - 改为 CPU 侧生成 2 次幂开放寻址哈希表（装载因子 <= 0.5），GPU 端单次 `Load4` 平均命中；将 `TRIANGLES` 顶点/索引拷贝着色器重写为向量化指令；将多次 `PreludeSends` 合并进单个开启的命令列表。
+3. **RX 7000 + 外部 XeFG 4x 防死锁与防帧步调雪崩体系**（提交 `f2dee0a`, `fb9f83c`, `decac36`, `0638007`, `0e57b34`, `2233f85`）
+   - **`LARP_PRESENT_MAX_INFLIGHT=2`** 与 **`PRESENT_SLOW_MASK`**（8 帧位掩码捕获 3x/4x/6x 慢帧雪崩），解决 XeFG 外部帧生成共用图形队列时提交队列无限堆积。
+   - **`should_drain_present` 分级有界预排空**：不仅识别菜单回 3D（`<2500 -> >=4500` draws），更针对任务室内转街区的 **`scene_surge_spike`**（`cur_draws >= 6500 && cur_draws >= prev_draws + 3000`）执行最长 35 ms 的有界排空，避免 Streamline `sl.dlss_g.dll` 的 GPU 围栏 `Wait` 超时卡死（解决了 `2,737 -> 9,066` draws 导致的 30 秒 `CardWait` 假死锁死）。
+   - 跨队列死锁免锁快照（>5s / >30s `fence_wait` 时记录各队列卡点）、TLS 分配 `VirtualQuery` `MEM_FREE` 回退扫描（`2233f85`）、燃烧植被像素着色器 `AMD_UNSAFE_KILLS_GO_ON` 防 `0x887A0006` TDR（`29972be`）。
+4. **WDDM 16.5 GB 显存边界与长时间稳定性加固**（提交 `c301d53`, `e4b80c5`, `eebd279`）
+   - 修复原版只裁剪部分显存堆类型的问题，对 `Card`、`CardTilesFixed`、`CardRt` 统一记录 `empty_since` 并在压力下统一紧急裁剪空闲堆（防止囤出 2 GB 空闲堆把 XeFG 挤到换页悬崖）。
+   - 支持 `LARP_CARD_BUDGET_MB` 环境变量，并通过长局实测推翻 `keptMipsMb=1024` 的虚假高收益，定稿 `keptMipsMb=512` + `LARP_RT_LARGE_BLOCKS=0` + `LARP_RT_CARD_HEAP_MB=8` 防长时间显存碎片压缩风暴。
+5. **CPU 编译与多线程热路径优化**（提交 `b4fef6f`, `b2b92a3`, `b4d7669`）
+   - Zen 4 编译参数调优；`objdirect`（`LARP_OBJECT_DIRECT=1`）锁拆分并移除热路径 `blake3` 哈希计算；`list/thin.rs` 进入 `Condvar` 睡眠前增加 48 次短自旋消除微任务内核切换；`descriptor.rs` 中描述符缓冲修改集合使用 `FastSet` 跳过全局 `buffers` 锁。
+   - 可选 RDNA 3 特性（默认关闭以免误触）：`LARP_CREATE_NOT_ZEROED`（写前读堆跳过零初始化）与 `LARP_VRS`（硬件 VRS Tier 2 转发，实测与 XeFG 4x 叠加会增大抖动，故默认 `0`）。
+6. **工程级踩坑与回归测试档案**（`docs/RDNA3_PITFALLS_AND_OPTIMIZATIONS.md`）
+   - 记录了十多项在 RX 7900 XT 上实测验证过的坑与解决方案（如 `Fsr4GpuSupport` 设为具体数值导致失去 WMMA 路径、`build-30` XeFG 内核退化、`keptMipsMb=1024` 显存囤积风暴、`thin=8` 线程争用等），供社区继续维护参考。
 
-测试平台：RX 7900 XTX，Ryzen 7 9800X3D，32 GB 内存。设置：Series X，输出 1920×1080，未设置超分，光线追踪开，60 帧上限，帧生成关，缓存已预热。每轮在开场场景中测 120 秒（镜头持续转动），之前先稳定 30 秒，记录每一帧的时间（`LARP_FRAMETIMES`）。测试日期 2026-12-11。
+### 二、社区 PR、兄弟分支与参考项目引用（明确致谢）
 
-| 轮次 | 平均帧率 | 1% 低帧 | 0.1% 低帧 | 最长一帧 |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 41.1 | 36.5 | 34.9 | 29.0 毫秒 |
-| 2 | 41.1 | 36.3 | 34.2 | 29.8 毫秒 |
-| 3 | 42.5 | 37.7 | 36.1 | 28.8 毫秒 |
-| **平均** | **41.6** | **36.9** | **35.1** | |
+| 来源 | 引用的 PR / 提交 | 在本分支中的作用与备注 |
+| --- | --- | --- |
+| **上游基线** | `LarpCity/larp`、`skuza-oss/vodka`、`VGLALALA/vodka-rdna`（v1.33） | 兼容层、HLE、D3D12 翻译层与启动器的主体代码基础（GPL-3.0-or-later）。注：原版 `VGLALALA/vodka-rdna` 仓库后续被 DMCA 下架（HTTP 451），本分支保留完整源码溯源。 |
+| **`VGLALALA/vodka-rdna` / `LarpCity` PR** | `#26`、`#27`、`#28`、`#36`、`#48`、`#49`（仅安全部分）、`#58`、`#62`、`#213`、`#452`、`#453`、`#454`、`#456`、`#459`、`#460`、`#461` | 显存压力恢复防抖与弹性预算、16 MiB 8x8 GPU detile 与 mip 屏障、DirectStorage 批量读取及事件驱动 Condvar 让出（`LARP_DSTORAGE_YIELD_MS=4`）、RDNA 3 CardRt 与预构建 BLAS 压缩、异步 `larp-log` 后台 stderr 写入、PR #62 demand-zero mip 读缓冲（`LARP_MIPS_DEMAND_ZERO=1`）、多 worker early mip、TLAS 可见性屏障与分页死锁防护等。 |
+| **`LarpCity` 上游补丁与提交** | `#2864`、`#3577`、`#4088`、`#4173`、`#4176`、`e8b3277` | 按列表缓存 draw 堆表、小上传散射/分片脏追踪 `objdirect`、64 路条带锁并行堆供给（512B 标记）、跨 Present 队列的两阶段视图槽位回收等。 |
+| **[`xSavunBeyHD/redline`](https://github.com/xSavunBeyHD/redline) 与 [`Kosko4578/yotikz`](https://github.com/Kosko4578)** | `redline a8668af`<br>`redline b7d7695`（源自 `yotikz c665af67`）<br>`redline b87905a` + `7192ce1`（源自 `yotikz 270da16c`）<br>`redline 4e62136` | 1. AMD `DxcCache` / `DxCache` 冷着色器缓存工作集裁剪（默认开启，可用 `LARP_DRIVER_CACHE_TRIM=0` 关闭）与 PSO `hit_rate` 汇总日志；<br>2. 旧式纹理屏障按 `ResourceBarrier` 调用合并批处理（**由本项目二次改写为兼容本地窄同步范围 `state_sync_access` 且零 `Vec` 分配**）；<br>3. 描述符 `VIEWS` 表 `Mutex` -> `RwLock` 共享读快路径；<br>4. `frame.rs` 接入 Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`（250 µs 自旋尾，降级 1500 µs）。 |
+| **未内置的外部运行时组件（仅搭配推荐）** | [`optiscaler/OptiScaler`](https://github.com/optiscaler/OptiScaler)<br>[`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)<br>[`zgauthier2000/fsr4-shader-performance-overrides`](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) | 本分支使用的外部超分/插帧方案。**这些二进制文件不包含在本仓库中**，请前往各自官方仓库按各自许可证下载。在 RX 7900 XT 上推荐使用 `dlssg-to-xefg` **`build-29`** 搭配 Cyboman FSR 4 调优版与 OptiScaler。 |
 
-三轮中没有任何一帧超过 30 毫秒。这些数据不能和 VODKA 自己的 NVIDIA 数据或其他分支公布的数据直接比较：显卡、场景和设置都不同。
+---
 
-## AMD 上原来的问题和我们的改动
+## 已验证踩坑记录（重要！）
 
-VODKA 从不检查显卡是不是 AMD，所以 larp 的 AMD 版本里那些兼容措施它都没有；而且它自己的一处改动会让 AMD 驱动崩溃。
+以下选项**千万不要乱开**（均已在 RX 7900 XT 上复现过翻车并写进工程档案）：
 
-- **着色器编译崩溃**（`amdxc64.dll+0xe8f875`，每次启动都会发生）。VODKA v0.4.7 让每个已加载视图的尺寸查询都使用单独的句柄，AMD 的编译器在这样生成的三个光线追踪解析着色器上崩溃。现在只有缓冲区的尺寸查询使用单独句柄，和 larp 的做法一致。
-- **AMD 兼容措施，检测到 AMD 显卡时自动开启**（来自 larp 的 AMD 版本和 [ReVictory-RDNA3](https://github.com/VGLALALA/ReVictory-RDNA3)）：
-  - 光线追踪结构构建器的原子操作前加内存栅栏（`LARP_BVH_FENCES`）；
-  - 像素着色器里的统一描述符索引从第一条 lane 读取（`LARP_HEAP_FIRST_LANE`）；
-  - 跨组屏障的 UAV 设为全局一致（`LARP_COHERENT_VIEWS`）；
-  - 被丢弃的像素在丢弃处直接退出（`LARP_NO_LIVE_QUADS`）；
-  - 在此基础上，所有像素都越过丢弃继续执行，被丢弃的像素在最后才丢弃，天空下的树叶不再有阶梯状描边（`LARP_KILLS_GO_ON`，larp #3535；RX 6000 显卡上默认关闭，设为 `all` 可开启；也可以填着色器哈希列表）；
-  - 位域和宽乘法改用普通整数运算（`LARP_PLAIN_INTS`）；
-  - 无法按 64 lane 翻译的程序改用 32 lane 的形式；
-  - 管线编译线程最多 8 个，并跳过可破碎玻璃的预处理着色器（`LARP_AMD_GLASS_PREPASS=1` 可恢复）。
+1. **`LARP_VRS` / `vrs_enabled` 必须保持关闭（`0` / `off`）**
+   实测 VRS Tier 2 开启后叠加 XeFG 4x，帧间抖动 95 分位从 `6.7 ms` 暴涨至 `11.1 ms`（+66%），重载下 P99 达到 `65 ms`，直接导致 1% Low 掉到 10 fps 左右。
+2. **`Fsr4GpuSupport` 必须保持 `auto`（OptiScaler.ini）**
+   不要手动写 `3` 或任何数字！否则 OptiScaler 会改用自定义 `IAmdExtD3DDevice8` 包装器，导致 XeFG 从 AMD 硬件 WMMA（`WaveMatrices=2` / `AmdIntrinsics`）掉到慢速通用路径，帧率掉 40–50%。
+3. **`LARP_PTLAS=0`（严禁开启持久化 TLAS）**
+   PR #49 的 `PERFORM_UPDATE` 持久化 TLAS 在 Windows AMD 驱动上会触发 `0x887A0006` 设备移除。
+4. **`dlssg-to-xefg` 不要盲目追新到 `build-30` / `build-31`**
+   `build-30` 引入的低分辨率 MV/深度四分格与上下文重建在 RX 7900 XT 4K 4x 下会让 kernel 创建时间从 `6 ms` 暴涨到 `576 ms`，P99 恶化至 `40–52 ms`。实测最稳仍是 **`build-29`**。
+5. **不要开启 `LARP_HEAP_DIRECT=1`、`LARP_TEXHEAP_FAST_PLACE=1`、`LARP_LARGE_TILE_HEAPS=1`**
+   前两个分别导致 RDNA 3 GPU 耗时增加 6–10 ms 和绕过显存余量检查导致爆显存挂死；最后一个会预扩张空闲大瓦片堆囤积显存。
 
-  每个开关都可以设为 `0` 或 `1`；在 NVIDIA 显卡上它们不改变任何行为。
-- **视图堆固定为 1,000,000 个视图**（`LARP_UNCAPPED_VIEWS=1` 使用更大的堆）。替换着色器里写死了这个堆的槽位；larp 的 AMD 版本发现，AMD 上用更大的堆时游戏世界会全黑。
-- **工具**：`LARP_FRAMETIMES=<文件>` 记录每一帧的间隔；`LARP_PIPELINE_TRACE`、`LARP_PREPARE_ONLY`、`LARP_PREPARE_SAVE` 用来找出让驱动编译器崩溃的着色器。
+---
 
-## 配置要求
+## 推荐配置参数
 
-- **AMD Radeon 显卡**，支持 Direct3D 12、Shader Model 6.6 和硬件光线追踪。只在 RX 7900 XTX 上测试过。NVIDIA 显卡请直接用 [VODKA](https://github.com/skuza-oss/vodka)。
-- Windows 10 或 11 x64，支持 AVX2 的 x86-64-v3 处理器。
-- 程序旁边需要 Microsoft Direct3D 12 Agility SDK 1.620.2 和 AMD FidelityFX（`play.ps1` 会自动下载）。
-- 你自己的 Xbox Series 版游戏副本。
+### 1. 关键环境变量（参考 `launcher-config.json` 的 `customEnv`）
+```json
+{
+  "LARP_AMD_FAST_FP": "1",
+  "LARP_RT": "hardware",
+  "LARP_RT_FAST_TRACE": "all",
+  "LARP_RT_COMPACT_MOST": "12",
+  "LARP_RT_CARD_HEAP_MB": "8",
+  "LARP_RT_LARGE_BLOCKS": "0",
+  "LARP_RT_SCOPED_BARRIERS": "1",
+  "LARP_OPT_RT_KEPT_PLACE": "1",
+  "LARP_RT_REHYDRATE_FAST_BUILD": "1",
+  "LARP_ONE_QUEUE": "1",
+  "LARP_ASYNC_COMPUTE": "0",
+  "LARP_ASYNC_RESIDENT": "0",
+  "LARP_COPY_QUEUE_TILES": "0",
+  "LARP_CARD_BUDGET_MB": "15200",
+  "LARP_KEPT_MIPS_MB": "512",
+  "LARP_MIPS_DEMAND_ZERO": "1",
+  "LARP_DSTORAGE_YIELD_MS": "4",
+  "LARP_OBJECT_DIRECT": "1",
+  "LARP_THIN_THREADS": "6",
+  "LARP_SUBRENDER_WORKERS": "6",
+  "LARP_PRESENT_MAX_INFLIGHT": "2",
+  "LARP_SLOT_PACE": "1",
+  "LARP_VRS": "0",
+  "LARP_CREATE_NOT_ZEROED": "0",
+  "LARP_PTLAS": "0"
+}
+```
 
-## 更多
+### 2. `settings.ini` 推荐画质项（4K 输出 + Balanced 超分）
+- `[picture]`：
+  - `upscaler = fsr`
+  - `upscaler_mode = balanced`（内部渲染 `2224×1248` -> 4K；追求更锐画面可用 `quality`）
+  - `draw_scale = 80%`、`traffic_density = 75%`、`crowd_density = 75%`
+  - `motion_blur = off`、`frame_generation = off`（原生插帧关闭，交由外部 XeFG 4x）
+  - `vrs_enabled` 不设置（或确保 `[untested]` 中 `vrs_enabled = off`）
+- `[untested]`：
+  - `volumetrics_quality = high`、`water_quality = high`（把主机原生的 Special `4` 拉回 `high`，省显存且减少水面开销）
+  - `reflection_quality = low`、`rt_directional_shadows = low`、`rt_local_shadows = low`、`rt_dynamic_shadows = off`
+  - `mirror_quality = high`
 
-VODKA 自带的功能说明（超宽屏、键鼠操作、后期特效开关、Mod 等）、从源码构建的方法和完整致谢，请看[英文 README](README.md#using-it-from-vodkas-guide)。
+---
 
-## 许可证和致谢
+## 从源码编译
 
-vodka-rdna 和 VODKA 一样，使用 **GPL-3.0-or-later** 许可证。
+环境要求：
+- Windows 10/11 x64，安装 Visual Studio 2022 C++ 桌面开发工具链（MSVC）。
+- 安装 Rust stable 工具链（仓库含 `rust-toolchain.toml`）。
 
-- **VODKA**（skuza 及贡献者）是本分支的基础：除了上面的 AMD 改动，其余全部来自他们。[skuza-oss/vodka](https://github.com/skuza-oss/vodka)
-- AMD 兼容措施移植自 **larpcity/larp** 的 AMD 版本、**iceboerg00/larp-amd** 和 **ReVictory-RDNA3**。
+构建命令（PowerShell）：
+```powershell
+git clone https://github.com/lyx178238820-source/vodlka-7000series.git
+cd vodlka-7000series
+cargo build --release -p larp
+```
+编译完成后，主程序生成在 `target\release\vodka.exe`（或 `larp.exe`，取决于 Cargo target 名称）。
+
+运行前你需要准备**你自己的**游戏目录以及对应运行库（Agility SDK、FSR DLL 等，可通过上游 `scripts/get-runtimes.ps1` 下载校验），并把编译出的 `vodka.exe` 放到运行目录中。首次运行 PSO 编译耗时较长（取决于 CPU 性能约 10–25 分钟），编译完成的管线会缓存在本地，后续启动通常在 1 分钟内进入。
+
+---
+
+## License & Credits
+
+- 本项目基于 **GPL-3.0-or-later** 许可发布，完整条款见 [LICENSE](LICENSE)。
+- 再次感谢所有上游作者与社区贡献者：`LarpCity/larp` 团队、`skuza-oss`（VODKA）、`VGLALALA`（vodka-rdna）、`xSavunBeyHD`（redline）、`Kosko4578`（yotikz）、以及所有提交过 PR 与测试反馈的社区成员。
