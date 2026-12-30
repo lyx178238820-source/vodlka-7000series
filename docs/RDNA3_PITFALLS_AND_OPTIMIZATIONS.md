@@ -304,3 +304,27 @@
   - PSO 缓存：`hit_rate=100.0%`（`loaded_with_blob=14363 made_without=0`），0 重编、0 损坏。
   - 8,100–8,400 draws 稳态街区段：`prep_ms` 降至 **`3.0–3.5 ms`**（约 `28.7 fps` 原生），帧间变化 95 分位抖动稳定在 **`1.9–2.4 ms`**（P99 帧间隔 `38.4–40.6 ms`）；显存 `card_mb` `11.9–12.0 GB`，`moved=0`，`level=0`。
   - `check_wmma_health.ps1` 全部 `[PASS]`。
+
+## 十四、2026-12-30 PengVIn 源码调研与本地 CPU 补丁 A/B 实测（结论：默认保持关闭，opt-in 保留）
+
+### 1. PengVIn 项目结构与平台边界
+- **获取渠道**：不在 GitHub（DMCA 风险），托管在 Radicle `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`（HTTP 元数据接口 `https://oak.radicle.garden/api/v1/repos/...` 可免客户端只读拉取源码，最新 `main` = `868b0c82` / PengVIn 0.3.3 hotfix）。
+- **架构差异**：PengVIn 是**纯 Linux + Vulkan / RADV 原生层**（README 明确 “Windows is not and will not be supported”），其高帧率主要来自魔改 Mesa/RADV 驱动、VK 内存/队列直映射与 Linux 调度，这部分**无法直接移植到 Windows D3D12**（也不能在 Windows 上运行它的二进制）。
+- **跨平台可借鉴点**：其 `crates/pengvin-game/src/` 下有一批针对同一零售版 `1.0.2.1` 的纯 x86-64 原地补丁（`tupdate.rs`、`spin_fixes.rs`（引自 `larp-more-better`）、`job_workers.rs` 等）。
+
+### 2. 本地测试移植的 4 个原地补丁（`apps/larp/src/pengvin_opts.rs`）
+1. `vic_MarkStreamingBitRaw`（`+0x4D9_EDF0`）：读先于锁（`test` 已置位则跳过 `lock or`）。
+2. `tupdate_prefetch`（`+0x4EE_A9A0`）：预渲染桶领取循环去掉冗余 `mov eax, eax` 改为 `prefetcht0 [rax+0x40]`。
+3. 2048 槽 MPMC 任务队列出队（`+0x4D9_DA60`）：重试路径插入 `pause`。
+4. 任务工作线程空闲标记顺序（`+0x221_C381`）：`xchg idle` 提到两次队列检查之前。
+
+### 3. 隐藏桌面 75 秒严格同镜头 A/B 结果
+> 注意：镜像哈希参数为完整 64 位十六进制 `b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`（不是 16 位前缀，首测写成短哈希导致安全门未生效；`r71` 恰好成为完美的“同二进制未开补丁”基线）。
+
+| 轮次 | 补丁状态 | 同负载 7,800–9,200 draws 窗口均值 | 稳态中位帧时间（`med < 38 ms`） | 稳态 P99 | 稳态 95% 帧间抖动 (`j95`) | PSO 缓存 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `r71_pengvin_cpu_opts` | 基线（4/4 未生效） | **30.19 fps**（均值 8,360 draws，13 窗口） | 27.3 ms | 42.4 ms | **4.33 ms** | `hit_rate=100.0%`（14,363/14,363） |
+| `r72_pengvin_cpu_opts_active` | 4/4 全部命中并生效 | **29.72 fps**（均值 8,233 draws，13 窗口；更低负载反而更慢） | **26.7 ms**（略好 0.6 ms） | **40.6 ms**（略好 1.8 ms） | **5.59 ms**（变差 +1.26 ms） | `hit_rate=100.0%` |
+
+- **分析**：开启后平均帧时间与 P99 微幅改善（中位 27.3->26.7 ms），但**同 Draw 负载下平均帧率略降（-1.6%）、CPU 准备耗时 `prep_ms` 上升（`3.9 ms -> 4.92 ms`）且稳态帧间抖动 `j95` 从 `4.33 ms` 升至 `5.59 ms`（+29%）**——结合此前用户多次反馈的“宁可平均帧略稳，也不要 1% Low / 抖动尖峰变差”的红线，**决定将 `LARP_TITLE_CPU_OPTS` 设为默认关闭（opt-in，传 `1` 才开启）**，代码保留并附带字节+BLAKE3 校验，供后续特定场景单独组合验证（例如单开 `MPMC pause` 或单开 `prefetch`）。
+- 当前已重新部署默认关闭该模块的 `vodka.exe` 到 `D:\GTA6-PC\vodka-rdna\vodka.exe`（表现与 `r71` 基线完全一致）。
