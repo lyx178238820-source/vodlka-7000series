@@ -328,3 +328,27 @@
 
 - **分析**：开启后平均帧时间与 P99 微幅改善（中位 27.3->26.7 ms），但**同 Draw 负载下平均帧率略降（-1.6%）、CPU 准备耗时 `prep_ms` 上升（`3.9 ms -> 4.92 ms`）且稳态帧间抖动 `j95` 从 `4.33 ms` 升至 `5.59 ms`（+29%）**——结合此前用户多次反馈的“宁可平均帧略稳，也不要 1% Low / 抖动尖峰变差”的红线，**决定将 `LARP_TITLE_CPU_OPTS` 设为默认关闭（opt-in，传 `1` 才开启）**，代码保留并附带字节+BLAKE3 校验，供后续特定场景单独组合验证（例如单开 `MPMC pause` 或单开 `prefetch`）。
 - 当前已重新部署默认关闭该模块的 `vodka.exe` 到 `D:\GTA6-PC\vodka-rdna\vodka.exe`（表现与 `r71` 基线完全一致）。
+
+## 十五、2026-12-30 深挖 PengVIn Linux/Vulkan 机制向 Windows D3D12 重写迁移评估
+
+### 1. 为什么 PengVIn 在 Linux 上快，哪些机制在 Windows 物理上无法复刻？
+PengVIn 在 Linux 上的性能主要来自三项 Linux/开源驱动专属能力：
+1. **魔改 Mesa/RADV 驱动补丁**：直接修改内核驱动与编译器（Windows 的 `amdxc64.dll` 闭源且受签名保护）；
+2. **统一主机虚拟内存直通（`um::map_gpu_only_keep_cpu`）**：在 Linux AMDGPU + Vulkan 下把同一物理页同时映射为 GPU 本地窗口（窗口 B）与 CPU 可读窗口（窗口 A，如 `pager_vram.rs`），消除 CPU->GPU 拷贝税；Windows WDDM D3D12 不支持为 `CreatePlacedResource` 指定固定 GPU VA，无法复刻该映射；
+3. **RADV GFX12 专用 SPIR-V 着色器**：PengVIn 的 `pengvin-gpu/src/d3d12x/` 下大量 `.mesh` / `.comp` / `.glsl` 是针对 RADV 驱动手写的 SPIR-V，与 D3D12 PSO/DXIL 管线不兼容（且替换会作废本地已缓存的 83,565 个 PSO）。
+
+### 2. 尝试跨平台重写的核心机制：`g_frameheap` 每线程 8 KiB 无锁分配器
+- **移植内容**：将 `spin_fixes.rs::frameheap`（`+0x3_1E30`）重写迁移到 Windows `vodka`（[pengvin_opts.rs](../apps/larp/src/pengvin_opts.rs) `mod frameheap`）：
+  - 去掉原版每次分配中的两次 64 位 `div`（2 次幂与 `0x30` 直接位运算/乘 3）；
+  - 对 `<= 1 KiB` 的小块分配采用**每线程、每堆 8 KiB 无锁切片**（`thread_local! PIECES`），只在耗尽时通过一次 `lock cmpxchg` 批量补货 8 KiB；
+  - **解决 Hook 冲突**：`frameheap_flip`（`+0x267_84B0`）原本已被 `heap_events.rs` Hook，直接复用现有 `flipping()` 回调里新增 `crate::pengvin_opts::frameheap_on_flip()` 递增 `EPOCH` 失效旧切片，**不重复安装 flip Hook**；溢出时安全回退原版分配函数。
+- **隐藏桌面实测（`r74_pengvin_frameheap_real` vs 两组未生效基线 `r71` / `r73`）**：
+
+| 轮次 | `g_frameheap` 分配器 | 同负载均值 FPS（均值 draws） | 稳态中位帧时间 | 稳态 P99 | 稳态 95% 抖动 (`j95`) | PSO 缓存 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `r71` | 关闭（原版） | 30.19 fps（8,360 draws） | 27.3 ms | 42.4 ms | 4.33 ms | `100.0%` |
+| `r73` | 关闭（同二进制基线） | 30.52 fps（8,090 draws） | 26.6 ms | 41.1 ms | **4.17 ms** | `100.0%` |
+| `r74` | **开启（已确认 placed）** | 30.28 fps（8,061 draws） | 26.6 ms | **40.5 ms** | **4.46 ms** | `100.0%` |
+
+- **结论**：移植代码在 Windows 上运行完全稳定、0 崩溃、0 丢绘制，中位帧时/P99 与最佳基线持平（均在 0.3 ms 噪声范围内），但**同 Draw 负载下帧率与 95% 抖动均无实质性提升**（`j95` 4.17–4.33 ms -> 4.46 ms）。这说明 7800X3D 的 3D V-Cache 与原生堆锁在 30 fps 重 GPU 瓶颈场景下，`g_frameheap` 锁争用本身已不构成主要瓶颈。
+- **处理**：保留完整移植代码与单测，`LARP_FRAMEHEAP_FAST` 设为默认关闭（传 `1` 开启），当前 `D:\GTA6-PC\vodka-rdna\vodka.exe` 已重新编译部署为默认关闭的干净基线版本。

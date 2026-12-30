@@ -213,7 +213,9 @@ extern "system" fn flipping() -> u64 {
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {
-        return original();
+        let out = original();
+        crate::pengvin_opts::frameheap_on_flip();
+        return out;
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the table's globals of this image; the flip runs on the
@@ -225,7 +227,9 @@ extern "system" fn flipping() -> u64 {
             print_seen();
         }
     }
-    original()
+    let out = original();
+    crate::pengvin_opts::frameheap_on_flip();
+    out
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
