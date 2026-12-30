@@ -1678,20 +1678,44 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// gives the two states, with every access either holds, recorded as a
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
+#[allow(dead_code)]
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let (bs, ba) = state_sync_access(before);
-    let (as_, aa) = state_sync_access(after);
-    let record = TextureRecord {
-        sync: [bs, as_],
-        access: [ba, aa],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+/// Batched [`title_transition`] for all texture transitions in one title
+/// `ResourceBarrier` call, submitted as a single enhanced-barrier group so
+/// state tracking, twin handling and `Record` run once per call rather than
+/// once per texture. Keeps each transition's exact `state_sync_access` so
+/// unrelated pipeline stages are not stalled. Reuses a thread-local buffer
+/// so recording allocates nothing on the hot path.
+pub(crate) fn title_transitions(list: &HostList, each: &[(usize, u32, u32, u32)]) {
+    if each.is_empty() {
+        return;
+    }
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RECORDS.with_borrow_mut(|records| {
+        records.clear();
+        records.reserve(each.len());
+        for &(resource, subresource, before, after) in each {
+            let (bs, ba) = state_sync_access(before);
+            let (as_, aa) = state_sync_access(after);
+            records.push(TextureRecord {
+                sync: [bs, as_],
+                access: [ba, aa],
+                layout: [state_layout(before), state_layout(after)],
+                resource,
+                sub: [subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            });
+        }
+        let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        records.clear();
+    });
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a

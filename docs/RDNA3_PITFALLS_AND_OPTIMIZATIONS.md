@@ -286,3 +286,21 @@
 - **修复**：
   - `should_drain_present` 新增 `scene_surge_spike`：`cur_draws >= 6500 && cur_draws >= prev_draws + 3000`（冷却期亦生效），遇到 Draw 陡增时执行 **35ms** 有界队列预排空（普通慢帧保持 20ms，稳态不受影响）。
   - 完全移除 `HostList::full_synced` 去重跳过逻辑，`title_groups` / `sync_wait` 每次均完整下发屏障并递增 `indirect_epoch`。
+
+## 十三、2026-12-30 屏障合并 + 描述符读锁 + 高精度定时器优化（零 PSO 失效）
+
+- **针对瓶颈**：实机长时间街区重负载（`8,000–10,800` draws/frame）时 CPU 录制准备耗时 `prep_ms` 偏高（约 `4.6–8.8 ms`），描述符 `VIEWS` 全局 `Mutex` 在翻译/录制多线程间互斥，旧式 `ResourceBarrier` 逐条纹理调 `title_groups` 重复扫描。
+- **落地三项优化**（不碰 `crates/larp-shader/`，全部保留 83,565 个已编译 PSO）：
+  1. **旧式纹理屏障单次调用批量化**（`barriers.rs` / `list.rs`，融合 `redline b7d7695`）：
+     - 新增 `barriers::title_transitions`，`list.rs::barrier` 用 `thread_local!` 缓冲 `MOVED` 收集一次 `ResourceBarrier` 调用内的所有纹理状态切换，一次性走 `title_groups`（`title_groups` 的 `READ` 缓冲同样复用，零额外堆分配，twin/state tracking/`Record` 每批只做一次）。
+     - 与 `redline` 原版不同，**保留本地 `state_sync_access` 精确 `(sync, access)` 映射**，绝不退回 `SYNC_ALL / ACCESS_COMMON` 全局停顿。
+  2. **描述符 `VIEWS` 表 `Mutex` -> `RwLock` + 共享读快路径**（`descriptor.rs` / `descriptor/stage.rs`，移植 `redline b87905a` + `7192ce1`）：
+     - `words_for` 先走 `VIEWS.read()` 查 `index` 命中即返回，仅新条目插入走 `.write()`；`view_at` / `views_kept` 改 `.read()`，`shape_number` / `forget` 改 `.write()`，消除多录制线程查表互斥。
+  3. **帧步调接入 Windows 高精度可等待定时器**（`frame.rs`，移植 `redline 4e62136`）：
+     - `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 线程局部定时器替代粗粒度 `std::thread::sleep`（精度抖动从 `0.5–1.5 ms` 降到 `~0.1 ms`），自旋尾 `SPIN_MARGIN` 从 `1500 us` 缩至 `250 us`，省下 CPU 忙等让给其他录制/翻译线程；不可用时自动降级回 `1500 us` + `std::thread::sleep`。
+- **验证与隐藏桌面实测（`r70_barriers_rwlock_hires`，75 秒）**：
+  - 单测：`larp-gpu` **650 passed / 0 failed**；Release 部署 `vodka.exe`（`28,575,744 B`）。
+  - 隐藏桌面隔离：默认桌面残留窗口 `0`，进程退出后无残留 `vodka.exe`（`vodka-launcher` 未受影响）。
+  - PSO 缓存：`hit_rate=100.0%`（`loaded_with_blob=14363 made_without=0`），0 重编、0 损坏。
+  - 8,100–8,400 draws 稳态街区段：`prep_ms` 降至 **`3.0–3.5 ms`**（约 `28.7 fps` 原生），帧间变化 95 分位抖动稳定在 **`1.9–2.4 ms`**（P99 帧间隔 `38.4–40.6 ms`）；显存 `card_mb` `11.9–12.0 GB`，`moved=0`，`level=0`。
+  - `check_wmma_health.ps1` 全部 `[PASS]`。
