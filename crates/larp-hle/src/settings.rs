@@ -137,23 +137,34 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
-fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
-        return Some(None);
+    fn parse(s: &Setting, value: &str) -> Option<Pick> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("default") {
+            return Some(None);
+        }
+        if s.choices.len() == 2
+            && s.choices[0].value == 0.0
+            && s.choices[1].value == 1.0
+        {
+            match value.to_ascii_lowercase().as_str() {
+                "0" | "false" | "no" => return Some(Some(0)),
+                "1" | "true" | "yes" => return Some(Some(1)),
+                _ => {}
+            }
+        }
+        if let Some(i) = s
+            .choices
+            .iter()
+            .position(|c| c.text.eq_ignore_ascii_case(value))
+        {
+            return Some(Some(i));
+        }
+        let n = value.parse::<f64>().ok()?;
+        s.choices
+            .iter()
+            .position(|c| (c.value - n).abs() < 1e-4)
+            .map(Some)
     }
-    if let Some(i) = s
-        .choices
-        .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
-    {
-        return Some(Some(i));
-    }
-    let n = value.parse::<f64>().ok()?;
-    s.choices
-        .iter()
-        .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
-}
 
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     let t = text.trim();
@@ -204,6 +215,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { .. } if s.choices.len() == 2 && s.choices[0].value == 0.0 && s.choices[1].value == 1.0 => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+            }
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -231,7 +249,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "cas" => Some(1.0),
             _ => None,
         },
-        // One of the option's own values, by its text.
         Target::Reflex | Target::AntiLag => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -1245,6 +1262,20 @@ mod tests {
         assert_eq!(listed_within(1680, 1050), (1664, 936));
         assert_eq!(listed_within(1280, 800), (1280, 720));
         assert_eq!(listed_within(800, 600), (1280, 720));
+    }
+
+    #[test]
+    fn switch_env_and_file_values_resolve_vrs_and_async_compute() {
+        for key in ["vrs_enabled", "async_compute_enabled"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert!(def.env.is_some(), "{key} must have an env override");
+            for off_text in ["0", "off", "OFF", "false"] {
+                assert_eq!(parse(def, off_text), Some(Some(0)), "{key}={off_text}");
+            }
+            for on_text in ["1", "on", "ON", "true"] {
+                assert_eq!(parse(def, on_text), Some(Some(1)), "{key}={on_text}");
+            }
+        }
     }
 
     #[test]

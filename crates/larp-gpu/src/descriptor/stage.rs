@@ -1011,6 +1011,39 @@ const PAGES: usize = 1 << 10;
 struct Page {
     live: AtomicU32,
     entries: Box<[Entry]>,
+    /// One bit per slot in `entries`, set while the slot holds a kept view,
+    /// so [`sweep`] visits only occupied slots instead of scanning all
+    /// `PAGE` (4096) entries (ported from Kosko4578/yotikz `a7499da`).
+    held: [AtomicU64; HELD_WORDS],
+}
+
+const HELD_WORDS: usize = PAGE / 64;
+
+impl Page {
+    #[inline]
+    fn mark_held(&self, slot: usize) {
+        self.held[slot / 64].fetch_or(1u64 << (slot & 63), Release);
+    }
+
+    #[inline]
+    fn clear_held(&self, slot: usize) {
+        self.held[slot / 64].fetch_and(!(1u64 << (slot & 63)), Release);
+    }
+
+    /// Slot indices whose occupancy bit was set when its word was read.
+    fn held_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.held.iter().enumerate().flat_map(|(w, word)| {
+            let mut left = word.load(Acquire);
+            std::iter::from_fn(move || {
+                if left == 0 {
+                    return None;
+                }
+                let bit = left.trailing_zeros() as usize;
+                left &= left - 1;
+                Some(w * 64 + bit)
+            })
+        })
+    }
 }
 
 /// Entries by index, in pages made at their first use.
@@ -1022,6 +1055,7 @@ impl Table {
         let page = self.0.get(i as usize / PAGE)?.get_or_init(|| Page {
             live: AtomicU32::new(0),
             entries: (0..PAGE).map(|_| Entry::default()).collect(),
+            held: [const { AtomicU64::new(0) }; HELD_WORDS],
         });
         Some((page, page.entries.get(i as usize % PAGE)?))
     }
@@ -1669,10 +1703,11 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(page: &Page, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(page: &Page, i: u32, e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     if old.is_none() {
         page.live.fetch_add(1, AcqRel);
+        page.mark_held((i as usize) % PAGE);
     }
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
@@ -1742,7 +1777,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(page, e, &mut held, &kept, new, now)
+        put_kept(page, i, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1822,7 +1857,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(page, e, &mut held, &kept, new, now)
+        put_kept(page, i, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -2325,6 +2360,7 @@ fn forgot_in(
     e.view.store(std::ptr::null_mut(), Release);
     let kept = held.take()?;
     page.live.fetch_sub(1, AcqRel);
+    page.clear_held((i as usize) % PAGE);
     if kept.range.is_some()
         && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
@@ -2415,7 +2451,8 @@ pub(crate) fn sweep() {
             if page.live.load(Acquire) == 0 {
                 continue;
             }
-            for (n, e) in page.entries.iter().enumerate() {
+            for n in page.held_slots() {
+                let e = &page.entries[n];
                 let used = e.used.load(Relaxed);
                 if used == 0 {
                     continue;
@@ -2439,6 +2476,7 @@ pub(crate) fn sweep() {
                 let mut had_range = false;
                 if let Some(kept) = held.take() {
                     page.live.fetch_sub(1, AcqRel);
+                    page.clear_held(n);
                     had_range = kept.range.is_some();
                     count(let_go);
                     ended.push(Ended::Kept(kept));
@@ -3042,6 +3080,25 @@ mod tests {
         })
     }
 
+    #[test]
+    fn page_held_bitmask_tracks_only_occupied_slots() {
+        let page = Page {
+            live: AtomicU32::new(0),
+            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+            held: [const { AtomicU64::new(0) }; HELD_WORDS],
+        };
+        assert!(page.held_slots().next().is_none());
+        page.mark_held(0);
+        page.mark_held(63);
+        page.mark_held(64);
+        page.mark_held(4095);
+        let mut got: Vec<usize> = page.held_slots().collect();
+        assert_eq!(got, vec![0, 63, 64, 4095]);
+        page.clear_held(63);
+        got = page.held_slots().collect();
+        assert_eq!(got, vec![0, 64, 4095]);
+    }
+
     fn put_entry(
         table: &Table,
         ranged: &Mutex<Option<Ranged<u32, u32>>>,
@@ -3064,6 +3121,7 @@ mod tests {
         let view_ptr = Arc::as_ptr(&kept).cast_mut();
         if e.kept.lock().unwrap().replace(kept).is_none() {
             page.live.fetch_add(1, AcqRel);
+            page.mark_held((idx as usize) % PAGE);
         }
         e.view.store(view_ptr, Release);
         e.key.store(key_val, Release);

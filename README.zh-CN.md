@@ -54,6 +54,23 @@
 3. **刚进游戏的预热期（1% Low 短暂波动属正常现象）**：每次刚加载存档、刚进入 3D 游戏世界（或从主菜单/暂停菜单切回大世界）的最初 **10–30 秒** 内，引擎正在集中流式加载街区几何体与高精度纹理、首次提交一批尚未录制的命令列表，同时外部插帧（OptiScaler / XeFG 4x）也在重新同步 CPU/GPU 帧节奏。此阶段日志里的 **1% Low 帧率会暂时偏低或忽高忽低**（常伴随几次 `thin_wait_ms` / 首次 `Present` 尖峰），**等待一小段预热时间（约半分钟）后就会自行恢复平稳**。上表中的 1% Low 均取自跑稳后的长局统计；判断本分支是否退化也请以预热完成后的长局数据为准，不要用刚进门前几秒的瞬时值。
 4. **脱敏实测日志存档**：上表对应的真实长时间游玩原始遥测行（含每 5 秒 `draws/frame`、CPU 准备耗时、`times between presents` 帧间隔中位/P99、以及 `card memory summary` 的 `card_mb` 显存占用与各池分布、`moved`/`level` 换页指标）已脱敏精选存档在 [`docs/logs/rx7900xt_4k_gameplay_sanitized.txt`](docs/logs/rx7900xt_4k_gameplay_sanitized.txt)（已去除全部本地路径、用户名与任何第三方 Mod 日志行，方便核验与复测对照）。
 
+### 全极高画质（Full Ultra，零画质降级）引擎级重写（`v1.33-rdna3.1` 新增）
+
+针对玩家**自由选择完整 66 项 `ultra`（极高）画质**（不修改、也不只读锁定用户的 `settings.ini`，仅在兼容层用 `LARP_VRS=0`、`LARP_ASYNC_COMPUTE=0` 屏蔽引发抖动的子项）的场景，本轮新增了四项底层重写：
+1. **免锁精确 Fence 唤醒 `settle_for_fence(fence, value)`**（`host.rs` + `fence.rs`）：原版在 `SetEventOnCompletion(fence, NULL)` 时会拿全局提交锁并死等 relay 队列里**所有**新旧 flight 排空，导致 fence 从 GPU Signal 到 CPU 侧可见延迟高达 `20–53 ms`、每帧 8 次触发主线程 `Sleep(13–16 ms)` 轮询。现改为不拿提交锁、目标 fence 一达到期望值立即返回。
+2. **提交预取线程 `"LARP_SUBMIT_AHEAD": "1"` + `"LARP_PRESENT_MAX_INFLIGHT": "3"`**：将每帧约 `40–48` 次 `ExecuteCommandLists`（主提交线程原耗时 `10–11.7 ms`）交给独立高优先级线程 `larp-submit-ahead`，游戏线程仅做列表摘取（约 `2.6 ms`）。该项位于 `manifest.rs` 的 `RUNTIME_ONLY`，**不会使 PSO 缓存失效（命中率 100%）**。
+3. **描述符页占用位图清扫**（`descriptor/stage.rs`，思路参考 `Kosko4578/yotikz` `a7499da`）：`sweep()` 通过每页 64 位占位掩码只遍历已占用槽位，不再遍历每个非空页的全部 4,096 个表项，消除长时间游玩后提交锁内 `15–45 ms` 的清扫尖峰。
+4. **回读尾部精确 UAV 屏障**（`copyback/readbacks.rs`）与 **Fence 有界微自旋**（`fence_wait.rs`）：去掉每帧约 6 次全局 `pResource=None` UAV 屏障，并将中继线程 `after_signal` 进内核事件等待前加 128 次有界自旋快路径。
+
+**全极高画质隔离隐藏桌面 A/B 验证**（`3840×2160`、不锁画质，80–120 秒自动转动镜头 `-MoveCamera` 测试；脱敏遥测日志见 [`docs/logs/rx7900xtx_4k_ultra_r91_sanitized.txt`](docs/logs/rx7900xtx_4k_ultra_r91_sanitized.txt)）：
+
+| 测试轮次 | 引擎 / 运行参数（全部为全极高画质） | 原生平均 FPS | 原生整体 1% Low | 中位帧时间 | 最差窗口 P99 | 总卡顿数 | 稳态 1% Low | 峰值 `card_mb` / PSO 命中率 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `r79` 基线 | `INFLIGHT=2`、旧二进制 | `29.66` | `13.75 fps` | `34.1 ms` | `201.9 ms` | `27` | `17.83 fps` | 11,191 MB（`moved=0`） |
+| `r83` 运行参数 | `INFLIGHT=3`、`RT_COMPACT=4`、`VRS=0`、`ASYNC=0` | `31.46` | `18.05 fps` | `32.3 ms` | `177.2 ms` | `10` | `22.83 fps` | 11,512 MB（`hit_rate=100%`） |
+| `r90` 本轮重写 | 上述代码重写 + `SUBMIT_AHEAD=1`（80 秒） | `30.92` | `19.60 fps` | `32.4 ms` | `183.4 ms` | `6` | `22.54 fps`（**稳态 0 卡顿**） | 11,363 MB（`hit_rate=100%`） |
+| **`r91` 最终确认（120 秒）** | 最终版代码 + `SUBMIT_AHEAD=1` | **`32.03`** | **`20.85 fps`（较基线 +51.6%）** | **`31.6 ms`** | **`142.4 ms`** | `14`（甩镜头峰值段） | `22.41 fps` | 11,245 MB（`moved=0`，`hit_rate=100%`） |
+
 ---
 
 ## 相比原版 `vodka-rdna v1.33` 的主要改动
@@ -87,7 +104,7 @@
 | **上游基线** | `LarpCity/larp`、`skuza-oss/vodka`、`VGLALALA/vodka-rdna`（v1.33） | 兼容层、HLE、D3D12 翻译层与启动器的主体代码基础（GPL-3.0-or-later）。注：原版 `VGLALALA/vodka-rdna` 仓库后续被 DMCA 下架（HTTP 451），本分支保留完整源码溯源。 |
 | **`VGLALALA/vodka-rdna` / `LarpCity` PR** | `#26`、`#27`、`#28`、`#36`、`#48`、`#49`（仅安全部分）、`#58`、`#62`、`#213`、`#452`、`#453`、`#454`、`#456`、`#459`、`#460`、`#461` | 显存压力恢复防抖与弹性预算、16 MiB 8x8 GPU detile 与 mip 屏障、DirectStorage 批量读取及事件驱动 Condvar 让出（`LARP_DSTORAGE_YIELD_MS=4`）、RDNA 3 CardRt 与预构建 BLAS 压缩、异步 `larp-log` 后台 stderr 写入、PR #62 demand-zero mip 读缓冲（`LARP_MIPS_DEMAND_ZERO=1`）、多 worker early mip、TLAS 可见性屏障与分页死锁防护等。 |
 | **`LarpCity` 上游补丁与提交** | `#2864`、`#3577`、`#4088`、`#4173`、`#4176`、`e8b3277` | 按列表缓存 draw 堆表、小上传散射/分片脏追踪 `objdirect`、64 路条带锁并行堆供给（512B 标记）、跨 Present 队列的两阶段视图槽位回收等。 |
-| **[`xSavunBeyHD/redline`](https://github.com/xSavunBeyHD/redline) 与 [`Kosko4578/yotikz`](https://github.com/Kosko4578)** | `redline a8668af`<br>`redline b7d7695`（源自 `yotikz c665af67`）<br>`redline b87905a` + `7192ce1`（源自 `yotikz 270da16c`）<br>`redline 4e62136` | 1. AMD `DxcCache` / `DxCache` 冷着色器缓存工作集裁剪（默认开启，可用 `LARP_DRIVER_CACHE_TRIM=0` 关闭）与 PSO `hit_rate` 汇总日志；<br>2. 旧式纹理屏障按 `ResourceBarrier` 调用合并批处理（**由本项目二次改写为兼容本地窄同步范围 `state_sync_access` 且零 `Vec` 分配**）；<br>3. 描述符 `VIEWS` 表 `Mutex` -> `RwLock` 共享读快路径；<br>4. `frame.rs` 接入 Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`（250 µs 自旋尾，降级 1500 µs）。 |
+| **[`xSavunBeyHD/redline`](https://github.com/xSavunBeyHD/redline) 与 [`Kosko4578/yotikz`](https://github.com/Kosko4578)** | `redline a8668af`<br>`redline b7d7695`（源自 `yotikz c665af67`）<br>`redline b87905a` + `7192ce1`（源自 `yotikz 270da16c`）<br>`redline 4e62136`<br>`yotikz a7499da` | 1. AMD `DxcCache` / `DxCache` 冷着色器缓存工作集裁剪（默认开启，可用 `LARP_DRIVER_CACHE_TRIM=0` 关闭）与 PSO `hit_rate` 汇总日志；<br>2. 旧式纹理屏障按 `ResourceBarrier` 调用合并批处理（**由本项目二次改写为兼容本地窄同步范围 `state_sync_access` 且零 `Vec` 分配**）；<br>3. 描述符 `VIEWS` 表 `Mutex` -> `RwLock` 共享读快路径；<br>4. `frame.rs` 接入 Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`（250 µs 自旋尾，降级 1500 µs）；<br>5. 描述符页占用位图思想（由本项目基于自有 `Page::live` 机制独立改写实现）。 |
 | **未内置的外部运行时组件（仅搭配推荐）** | [`optiscaler/OptiScaler`](https://github.com/optiscaler/OptiScaler)<br>[`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)<br>[`zgauthier2000/fsr4-shader-performance-overrides`](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) | 本分支使用的外部超分/插帧方案。**这些二进制文件不包含在本仓库中**，请前往各自官方仓库按各自许可证下载。在 RX 7900 XT 上推荐使用 `dlssg-to-xefg` **`build-29`** 搭配 Cyboman FSR 4 调优版与 OptiScaler。 |
 
 ---
@@ -106,6 +123,8 @@
    `build-30` 引入的低分辨率 MV/深度四分格与上下文重建在 RX 7900 XT 4K 4x 下会让 kernel 创建时间从 `6 ms` 暴涨到 `576 ms`，P99 恶化至 `40–52 ms`。实测最稳仍是 **`build-29`**。
 5. **不要开启 `LARP_HEAP_DIRECT=1`、`LARP_TEXHEAP_FAST_PLACE=1`、`LARP_LARGE_TILE_HEAPS=1`**
    前两个分别导致 RDNA 3 GPU 耗时增加 6–10 ms 和绕过显存余量检查导致爆显存挂死；最后一个会预扩张空闲大瓦片堆囤积显存。
+6. **配合 `SUBMIT_AHEAD=1` 时保持 `LARP_PRESENT_MAX_INFLIGHT="3"`，不要开 `"4"` 或 `COPY_QUEUE_TILES="1"` / `THIN_THREADS="8"`**
+   全极高画质 A/B 实测：`INFLIGHT=4`（`r88`）卡顿暴增至 46 次、1% Low 跌到 13.54 fps；`COPY_QUEUE_TILES=1` + `THIN_THREADS=8`（`r86`）引发跨队列 fence 乒乓（卡顿 28 次、1% Low 13.82 fps）。另外把 DirectStorage 解压线程提到 `THREAD_PRIORITY_HIGHEST` 会在 8C/16T（7800X3D）上抢占主渲染线程导致稳态卡顿增加（`r84` 实测回滚）。
 
 ---
 
@@ -117,7 +136,7 @@
   "LARP_AMD_FAST_FP": "1",
   "LARP_RT": "hardware",
   "LARP_RT_FAST_TRACE": "all",
-  "LARP_RT_COMPACT_MOST": "12",
+  "LARP_RT_COMPACT_MOST": "4",
   "LARP_RT_CARD_HEAP_MB": "8",
   "LARP_RT_LARGE_BLOCKS": "0",
   "LARP_RT_SCOPED_BARRIERS": "1",
@@ -129,12 +148,15 @@
   "LARP_COPY_QUEUE_TILES": "0",
   "LARP_CARD_BUDGET_MB": "15200",
   "LARP_KEPT_MIPS_MB": "512",
+  "LARP_MIPS_FRAME_MAX": "8",
   "LARP_MIPS_DEMAND_ZERO": "1",
   "LARP_DSTORAGE_YIELD_MS": "4",
   "LARP_OBJECT_DIRECT": "1",
   "LARP_THIN_THREADS": "6",
   "LARP_SUBRENDER_WORKERS": "6",
-  "LARP_PRESENT_MAX_INFLIGHT": "2",
+  "LARP_SUBMIT_AHEAD": "1",
+  "LARP_SEND_AS_PREPARED": "0",
+  "LARP_PRESENT_MAX_INFLIGHT": "3",
   "LARP_SLOT_PACE": "1",
   "LARP_VRS": "0",
   "LARP_CREATE_NOT_ZEROED": "0",

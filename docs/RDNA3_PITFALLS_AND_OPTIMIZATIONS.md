@@ -353,3 +353,29 @@ PengVIn 在 Linux 上的性能主要来自三项 Linux/开源驱动专属能力�
 
 - **结论**：移植代码在 Windows 上运行完全稳定、0 崩溃、0 丢绘制，中位帧时/P99 与最佳基线持平（均在 0.3 ms 噪声范围内），但**同 Draw 负载下帧率与 95% 抖动均无实质性提升**（`j95` 4.17–4.33 ms -> 4.46 ms）。这说明 7800X3D 的 3D V-Cache 与原生堆锁在 30 fps 重 GPU 瓶颈场景下，`g_frameheap` 锁争用本身已不构成主要瓶颈。
 - **处理**：保留完整移植代码与单测，`LARP_FRAMEHEAP_FAST` 设为默认关闭（传 `1` 开启），当前 `D:\GTA6-PC\vodka-rdna\vodka.exe` 已重新编译部署为默认关闭的干净基线版本。
+
+## 全极高画质（Full Ultra，66 项默认 Ultra 不降画质）引擎层与提交链优化（r79–r91）
+
+### 铁律：不改用户画质、不锁 settings.ini
+- 用户明确要求在其自选的完整 `ultra` 预设上通过引擎/运行时层提升 1% Low。严禁为拉高帧数回退或只读锁定 `D:\GTA6-PC\larp-amd\data\7952987A\settings.ini`。
+
+### 踩坑与实测淘汰项（切勿重复开启）
+1. **`LARP_PRESENT_MAX_INFLIGHT="4"` 负优化**：`r88` 实测平均 29.14 fps、1% Low 13.54 fps、卡顿 46 次（`INFLIGHT=2` 太紧、`INFLIGHT=3` 在配合 `SUBMIT_AHEAD=1` 时最优）。
+2. **`LARP_COPY_QUEUE_TILES="1"` + `LARP_THIN_THREADS="8"` 负优化**：`r86` 实测 1% Low 跌到 13.82 fps、卡顿 28 次（跨队列 fence 乒乓）。保持 `LARP_COPY_QUEUE_TILES="0"`、`LARP_THIN_THREADS="6"`。
+3. **DirectStorage 工作线程提权至 `THREAD_PRIORITY_HIGHEST`（移植自 yotikz e877354）在 8C/16T 7800X3D 上负优化**：`r84` 实测 4 个高优先级解压线程在流式突发时抢占主渲染线程，稳态卡顿由 2 次升至 9 次、稳态 1% Low 由 22.83 跌至 19.36 fps。保持 `dstorage` 工作线程 `THREAD_PRIORITY_NORMAL`（`LARP_DSTORAGE_YIELD_MS="4"`）。
+4. **`LARP_SEND_AS_PREPARED="1"`（`PARTS=2`）无收益**：`r85` 实测 1% Low 低于关闭时；保持 `LARP_SEND_AS_PREPARED="0"`。
+
+### 本轮有效代码与运行时改动（零画质损失、PSO hit_rate=100.0%）
+1. **`crates/larp-gpu/src/descriptor/stage.rs`**：为 `Page` 增加 `held: [AtomicU64; 64]` 占位位图，`sweep()` 只遍历置位槽位而不再扫描整页 4096 项（移植思路自 yotikz `a7499da`），消除长时游戏后提交锁内的 3–45 ms 扫描尖峰。
+2. **`crates/larp-gpu/src/copyback/readbacks.rs` + `host.rs`**：回读拷贝尾部原先每帧约 6 次发出全局 `pResource=None` UAV 屏障，改为按源缓冲区去重的精确 `uav_barrier`（`thread_local!` 复用数组，用完立即清空）。
+3. **`crates/larp-gpu/src/host/fence_wait.rs`**：`after_signal` 注册内核事件前增加 128 次有界微自旋快路径，信号已就绪时直接跳过 `SetEventOnCompletion`/`WaitForSingleObject` 内核唤醒抖动。
+4. **`crates/larp-gpu/src/host.rs` + `fence.rs` 精确 `settle_for_fence(this, value)`**：原先 `SetEventOnCompletion(fence, NULL)` 会拿 `host.submitted` 锁并死等 relay line 里所有新旧 flight 全部落地；改为不拿提交锁，只要目标 `fence` 的值达到 `value` 即提前返回，不再被排在后面的无关 flight 阻塞。
+5. **`launcher-config.json` 开启 `"LARP_SUBMIT_AHEAD": "1"`**（位于 `manifest.rs` `RUNTIME_ONLY`，不触发 PSO 重编）+ `"LARP_PRESENT_MAX_INFLIGHT": "3"`：把标题约 40–48 次/帧的 `ExecuteCommandLists`（原在主提交线程花 10–11.7 ms）offload 到独立线程 `larp-submit-ahead`（优先级 HIGHEST），主线程 `ExecuteCommandLists` 只做 list detach（约 2.6 ms）。
+
+### 隐藏桌面全极高画质 A/B 实测对比（`-MoveCamera`）
+| 轮次 | 配置/版本 | 原生平均 FPS | 原生整体 1% Low | 平均中位帧时间 | 最差 P99 窗口 | 总卡顿数 | 稳态 1% Low | 显存 / PSO |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `r79_ultra_baseline` | 初始基线（`INFLIGHT=2`、旧 exe） | `29.66` | `13.75` | `34.1 ms` | `201.9 ms` | `27` | `17.83` | ~11.1 GB，`moved=0` |
+| `r83_ultra_code_opt` | `INFLIGHT=3` + `VRS=0` + `ASYNC=0` | `31.46` | `18.05` | `32.3 ms` | `177.2 ms` | `10` | `22.83` | ~11.2–11.5 GB，`hit_rate=100%` |
+| `r90_ultra_submit_ahead` | 上述代码重写 + `SUBMIT_AHEAD=1`（80s） | `30.92` | `19.60` | `32.4 ms` | `183.4 ms` | `6` | `22.54`（0 卡顿） | ~11.3 GB，`hit_rate=100%` |
+| `r91_ultra_final_confirm` | 同上最终配置（**120s 长稳态**） | **`32.03`** | **`20.85`（较基线 +51.6%）** | **`31.6 ms`** | **`142.4 ms`** | 14（集中于 70–100s 镜头甩动区间） | `22.41` | ~11.0–11.2 GB，`moved=0`，`hit_rate=100%` |

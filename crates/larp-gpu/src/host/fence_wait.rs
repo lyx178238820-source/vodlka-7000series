@@ -73,6 +73,23 @@ fn follow(
     }
 }
 
+/// Bounded micro-spin before registering a kernel event for a fence.
+/// Returns `Some(Ok(()))` once `completed() >= target`, `Some(Err(Stop::Removed))`
+/// if removal (`u64::MAX`) is observed, or `None` after `max_spins` polls.
+fn fast_spin(target: u64, max_spins: u32, mut completed: impl FnMut() -> u64) -> Option<Result<(), Stop>> {
+    for _ in 0..max_spins {
+        let v = completed();
+        if v == u64::MAX {
+            return Some(Err(Stop::Removed));
+        }
+        if v >= target {
+            return Some(Ok(()));
+        }
+        std::hint::spin_loop();
+    }
+    None
+}
+
 pub(super) fn after_signal(
     device: &ID3D12Device,
     fence: &ID3D12Fence,
@@ -83,6 +100,12 @@ pub(super) fn after_signal(
 ) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let start = Instant::now();
+    // Fast path: a short bounded micro-spin avoids kernel event registration
+    // and thread wakeup latency when the fence is already complete or completes
+    // within a few microseconds on the relay worker.
+    if matches!(fast_spin(target, 128, || unsafe { fence.GetCompletedValue() }), Some(Ok(()))) {
+        return;
+    }
     let mode = cardwait::mode();
     // SAFETY: the caller keeps the fence and its dedicated event alive
     // and serializes its waits. Signal was successfully enqueued.
@@ -302,6 +325,20 @@ mod tests {
             }
             assert_eq!(waits.get(), 9);
         }
+    }
+
+    #[test]
+    fn fast_spin_handles_ready_progress_and_removal() {
+        assert_eq!(fast_spin(9, 128, || 9), Some(Ok(())));
+        assert_eq!(fast_spin(9, 128, || u64::MAX), Some(Err(Stop::Removed)));
+        let mut calls = 0u32;
+        let res = fast_spin(9, 128, || {
+            calls += 1;
+            if calls >= 5 { 9 } else { 8 }
+        });
+        assert_eq!(res, Some(Ok(())));
+        assert_eq!(calls, 5);
+        assert_eq!(fast_spin(9, 4, || 3), None);
     }
 
     #[test]

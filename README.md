@@ -40,6 +40,24 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
 
 **Sanitized gameplay logs:** Curated raw telemetry lines (5-second FPS/draws/prep, frame-time `times between presents` percentiles, and `card memory summary` lines with `card_mb`, pool breakdowns, `moved`, and `level`) from the real long sessions behind the table above are archived in [`docs/logs/rx7900xt_4k_gameplay_sanitized.txt`](docs/logs/rx7900xt_4k_gameplay_sanitized.txt). All local paths, usernames, and third-party mod log lines have been stripped.
 
+### Full Ultra Preset (`极高画质`, Zero Visual Downgrade) Engine Optimizations (`v1.33-rdna3.1`)
+
+We also support **unlocked, full 66-option Ultra presets** (VRS and async compute disabled at the compatibility layer via `LARP_VRS=0` / `LARP_ASYNC_COMPUTE=0` without touching or read-only locking `settings.ini`). The following engine-level rewrites target Full Ultra 1% Low frame pacing:
+- **Lock-free scoped `settle_for_fence(fence, value)`** (`host.rs` + `fence.rs`): `SetEventOnCompletion(fence, NULL)` previously acquired the global submission lock and waited for **every** flight in the relay line to drain (including newer unrelated submissions), contributing to 20–53 ms fence-signal-to-CPU-value latency. It now returns as soon as the requested fence reaches its target value, without taking the submission lock.
+- **Offloaded queue submission (`LARP_SUBMIT_AHEAD=1` + `LARP_PRESENT_MAX_INFLIGHT=3`)**: moves the title's ~40–48 `ExecuteCommandLists` calls per frame (~10–11.7 ms of main-thread CPU work) onto the dedicated high-priority `larp-submit-ahead` thread, leaving only list detachment (~2.6 ms) on the title's submit thread. Listed in `manifest.rs` `RUNTIME_ONLY`, so **PSO cache stays 100% valid**.
+- **Per-page occupancy bitmask sweep** (`descriptor/stage.rs`, idea adapted from `Kosko4578/yotikz` `a7499da`): `sweep()` visits only occupied slots via a 64-bit-per-page bitmask instead of walking all 4,096 entries of every non-empty page, eliminating the 15–45 ms long-session sweeps under the submission lock.
+- **Scoped readback UAV barriers** (`copyback/readbacks.rs`): replaced the ~6/frame global `pResource=None` UAV barriers on readback copy-back tails with per-source-buffer deduplicated UAV barriers.
+- **Bounded micro-spin in `fence_wait`**: 128-iteration spin fast path before `SetEventOnCompletion`/`WaitForSingleObject` on the relay worker.
+
+**Isolated hidden-desktop A/B verification on Full Ultra (unlocked Ultra preset, `3840×2160`, `-MoveCamera` automated camera pan, 80–120 s post-load windows; telemetry archive: [`docs/logs/rx7900xtx_4k_ultra_r91_sanitized.txt`](docs/logs/rx7900xtx_4k_ultra_r91_sanitized.txt)):**
+
+| Run | Engine / Runtime Config (all Full Ultra) | Native Avg FPS | Native Overall 1% Low | Median Frame Time | Worst Window P99 | Total Hitches | Steady-State 1% Low | Peak `card_mb` / PSO Hit Rate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `r79` baseline | `INFLIGHT=2`, old binary | `29.66` | `13.75 fps` | `34.1 ms` | `201.9 ms` | `27` | `17.83 fps` | 11,191 MB (`moved=0`) |
+| `r83` runtime + env | `INFLIGHT=3`, `RT_COMPACT=4`, `VRS=0`, `ASYNC_COMPUTE=0` | `31.46` | `18.05 fps` | `32.3 ms` | `177.2 ms` | `10` | `22.83 fps` | 11,512 MB (`hit_rate=100%`) |
+| `r90` engine rewrites | Above code rewrites + `SUBMIT_AHEAD=1` (80 s) | `30.92` | `19.60 fps` | `32.4 ms` | `183.4 ms` | `6` | `22.54 fps` (**0 steady hitches**) | 11,363 MB (`hit_rate=100%`) |
+| **`r91` final (120 s)** | Same final engine + `SUBMIT_AHEAD=1` | **`32.03`** | **`20.85 fps` (+51.6% vs baseline)** | **`31.6 ms`** | **`142.4 ms`** | `14` (camera-pan bursts) | `22.41 fps` | 11,245 MB (`moved=0`, `hit_rate=100%`) |
+
 ---
 
 ## What Changed vs. Upstream `vodka-rdna v1.33`
@@ -68,7 +86,7 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
 | **Upstream Bases** | [`LarpCity/larp`](https://github.com/larpcity/larp), `skuza-oss/vodka` (VODKA), `VGLALALA/vodka-rdna` (v1.33) | Core Xbox Series -> D3D12 translation layer, HLE modules, and launcher (`GPL-3.0-or-later`). Note: `VGLALALA/vodka-rdna` was later DMCA'd (HTTP 451); full provenance is preserved in git history. |
 | **Upstream & `vodka-rdna` PRs** | `#26`, `#27`, `#28`, `#36`, `#48`, `#49` (safe subset only, no PTLAS), `#58`, `#62`, `#213`, `#452`, `#453`, `#454`, `#456`, `#459`, `#460`, `#461` | VRAM pressure hysteresis & elastic budgets, 16 MiB 8x8 GPU detile & mip barriers, batched DirectStorage & event-driven Condvar yield (`LARP_DSTORAGE_YIELD_MS=4`), RDNA 3 CardRt & BLAS compaction, async stderr logger (`larp-log`), demand-zero mip read buffers (`LARP_MIPS_DEMAND_ZERO=1`), multi-worker early mips, paging/TLS deadlock guards, TLAS visibility barriers. |
 | **Upstream Commits** | `#2864`, `#3577`, `#4088`, `#4173`, `#4176`, `e8b3277` | Per-list draw heap table caching, 4 KiB striped `objdirect` dirty tracking, 64-way striped parallel heap feed, lock-free untracked texevent teardown, two-phase view slot retirement. |
-| **[`xSavunBeyHD/redline`](https://github.com/xSavunBeyHD/redline)** & **[`Kosko4578/yotikz`](https://github.com/Kosko4578)** | `redline a8668af`<br>`redline b7d7695` (`yotikz c665af67`)<br>`redline b87905a` + `7192ce1` (`yotikz 270da16c`)<br>`redline 4e62136` | 1. Cold AMD `DxcCache` / `DxCache` working-set trimming + PSO `hit_rate` summary; 2. Batched legacy texture barriers per `ResourceBarrier` call (adapted here to keep our narrow `state_sync_access` and zero-allocation TLS buffers); 3. `RwLock` shared-read fast path for `VIEWS`; 4. Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` frame pacing. |
+| **[`xSavunBeyHD/redline`](https://github.com/xSavunBeyHD/redline)** & **[`Kosko4578/yotikz`](https://github.com/Kosko4578)** | `redline a8668af`<br>`redline b7d7695` (`yotikz c665af67`)<br>`redline b87905a` + `7192ce1` (`yotikz 270da16c`)<br>`redline 4e62136`<br>`yotikz a7499da` | 1. Cold AMD `DxcCache` / `DxCache` working-set trimming + PSO `hit_rate` summary; 2. Batched legacy texture barriers per `ResourceBarrier` call (adapted here to keep our narrow `state_sync_access` and zero-allocation TLS buffers); 3. `RwLock` shared-read fast path for `VIEWS`; 4. Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` frame pacing; 5. Per-page occupancy bitmask idea for staged-view sweeps (reimplemented on top of our `Page::live` scheme). |
 | **External Runtime Projects (Not Bundled)** | [`optiscaler/OptiScaler`](https://github.com/optiscaler/OptiScaler)<br>[`FakeMichau/dlssg-to-xefg`](https://github.com/FakeMichau/dlssg-to-xefg)<br>[`zgauthier2000/fsr4-shader-performance-overrides`](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) | Recommended upscaler/frame-gen stack. **No binaries from these projects are hosted here** — download them from their official repositories under their respective licenses. On RX 7900 XT we recommend `dlssg-to-xefg` **`build-29`** with `Fsr4GpuSupport=auto` and `WaveMatrices=2`. |
 
 ---
@@ -80,6 +98,7 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
 3. **Keep `LARP_PTLAS=0`** — persistent TLAS updates cause `0x887A0006` device removal on Windows AMD drivers.
 4. **Prefer `dlssg-to-xefg` `build-29` over `build-30` / `build-31`** — `build-30` introduced lowered MV/depth passes and slow context rebuilds (`576 ms` kernel creation) that degrade P99 frame times.
 5. **Keep `LARP_HEAP_DIRECT=0`, `LARP_TEXHEAP_FAST_PLACE=0`, `LARP_LARGE_TILE_HEAPS=0`.**
+6. **Keep `LARP_PRESENT_MAX_INFLIGHT=3` with `LARP_SUBMIT_AHEAD=1` — do not raise to `4` or force `LARP_COPY_QUEUE_TILES=1` / `LARP_THIN_THREADS=8`** — `INFLIGHT=4` (A/B `r88`: 46 hitches, 1% Low `13.54 fps`) and `COPY_QUEUE_TILES=1` + `THIN_THREADS=8` (A/B `r86`: 28 hitches, 1% Low `13.82 fps`) measurably degrade Full Ultra pacing. Raising DirectStorage worker threads to `THREAD_PRIORITY_HIGHEST` on 8C/16T CPUs also preempts the main render thread during streaming bursts (A/B `r84` regression) and was rejected.
 
 ---
 
@@ -90,7 +109,7 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
   "LARP_AMD_FAST_FP": "1",
   "LARP_RT": "hardware",
   "LARP_RT_FAST_TRACE": "all",
-  "LARP_RT_COMPACT_MOST": "12",
+  "LARP_RT_COMPACT_MOST": "4",
   "LARP_RT_CARD_HEAP_MB": "8",
   "LARP_RT_LARGE_BLOCKS": "0",
   "LARP_RT_SCOPED_BARRIERS": "1",
@@ -102,12 +121,15 @@ Based on `VGLALALA/vodka-rdna` (v1.33), `skuza-oss/vodka` and `LarpCity/larp`, t
   "LARP_COPY_QUEUE_TILES": "0",
   "LARP_CARD_BUDGET_MB": "15200",
   "LARP_KEPT_MIPS_MB": "512",
+  "LARP_MIPS_FRAME_MAX": "8",
   "LARP_MIPS_DEMAND_ZERO": "1",
   "LARP_DSTORAGE_YIELD_MS": "4",
   "LARP_OBJECT_DIRECT": "1",
   "LARP_THIN_THREADS": "6",
   "LARP_SUBRENDER_WORKERS": "6",
-  "LARP_PRESENT_MAX_INFLIGHT": "2",
+  "LARP_SUBMIT_AHEAD": "1",
+  "LARP_SEND_AS_PREPARED": "0",
+  "LARP_PRESENT_MAX_INFLIGHT": "3",
   "LARP_SLOT_PACE": "1",
   "LARP_VRS": "0",
   "LARP_CREATE_NOT_ZEROED": "0",

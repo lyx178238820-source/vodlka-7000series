@@ -6548,9 +6548,30 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] for a fence the title blocks on.
-pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+/// Whether a blocking wait for `target` can return: the fence's CPU-side
+/// value already reached `target` (it was signalled ahead of newer unrelated
+/// flights that are still in the air), or every flight in the line has landed.
+fn fence_settled(current: u64, target: u64, line_empty: bool, settling: bool) -> bool {
+    current >= target || (line_empty && !settling)
+}
+
+/// [`settle_now`] for a fence the title blocks on: returns as soon as `fence`
+/// reaches `value` without taking the submission lock or waiting for newer
+/// unrelated flights behind it in the relay line.
+pub(crate) fn settle_for_fence(fence: crate::object::This, value: u64) {
+    if !late() || HOST.get().and_then(Option::as_ref).is_none() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("settle: fence value");
+    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+    relay_wait(WHY_FENCE, |line| {
+        fence_settled(
+            crate::fence::value(fence),
+            value,
+            line.line.is_empty(),
+            line.settling,
+        )
+    });
 }
 
 /// Since the last frame-rate line, with [`late`]: the most host lists
@@ -17040,7 +17061,7 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
-fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -18751,6 +18772,15 @@ mod mips_sync_tests {
             true,
             D3D12_RESOURCE_STATE_COPY_DEST
         )));
+    }
+
+    #[test]
+    fn fence_settled_returns_once_fence_reaches_target_without_draining_newer_flights() {
+        assert!(super::fence_settled(10, 10, false, true));
+        assert!(super::fence_settled(12, 10, false, false));
+        assert!(!super::fence_settled(9, 10, false, true));
+        assert!(!super::fence_settled(9, 10, true, true));
+        assert!(super::fence_settled(9, 10, true, false));
     }
 
     #[test]

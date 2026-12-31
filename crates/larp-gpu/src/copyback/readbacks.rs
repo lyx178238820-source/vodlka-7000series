@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
 
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
@@ -536,14 +537,39 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
-    unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
-        for c in copies {
-            for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
-            }
-        }
+    // Scoped per-resource UAV barriers instead of a global `pResource=None`
+    // barrier so unrelated in-flight UAV waves are not drained on every readback.
+    thread_local! {
+        static RB_UAVS: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> = const { std::cell::RefCell::new(Vec::new()) };
+        static RB_SEEN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    RB_UAVS.with(|uavs| {
+        RB_SEEN.with(|seen| {
+            let mut uavs = uavs.borrow_mut();
+            let mut seen = seen.borrow_mut();
+            uavs.clear();
+            seen.clear();
+            for c in copies {
+                let key = c.shadow.buffer.as_raw() as usize;
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    uavs.push(crate::host::uav_barrier(&c.shadow.buffer));
+                }
+            }
+            unsafe {
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
+                for c in copies {
+                    for &(from, to) in &c.ranges {
+                        list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                    }
+                }
+            }
+            uavs.clear();
+            seen.clear();
+        });
+    });
 }
 
 /// The list holding `copies` could not be recorded.
