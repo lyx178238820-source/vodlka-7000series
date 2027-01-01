@@ -752,9 +752,21 @@ pub(super) fn format_deadlock_snapshot(s: &DeadlockSnapshot) -> String {
 }
 
 /// 采集当前全部宿主队列 Fence 与队头 Flight 的非阻塞快照（绝不持有或死等提交锁）。
+/// Default max in-flight presents is 3 (`SUBMIT_AHEAD` pairing); `0`/`off`
+/// disables the cap, and `1..=4` sets an explicit limit.
+fn parse_max_inflight(raw: Option<&str>) -> Option<usize> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => Some(3),
+        Some("0" | "off" | "false" | "no") => None,
+        Some(v) => v.parse::<usize>().ok().filter(|&n| (1..=4).contains(&n)).or(Some(3)),
+    }
+}
+
 fn should_drain_present(cooldown: u8, slow_mask: u8, prev_draws: u64, cur_draws: u64) -> bool {
     let menu_exit_spike = prev_draws < 2500 && cur_draws >= 4500;
-    let scene_surge_spike = cur_draws >= 6500 && cur_draws >= prev_draws.saturating_add(3000);
+    // Only extreme scene transitions (e.g. menu/load -> city) count as a surge;
+    // normal camera panning (e.g. 6500 -> 10220 draws) must not drain on Present.
+    let scene_surge_spike = prev_draws < 3500 && cur_draws >= 8500;
     menu_exit_spike || scene_surge_spike || (cooldown == 0 && slow_mask.count_ones() >= 3)
 }
 
@@ -1764,7 +1776,17 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) const HITCH_INFLIGHT_WAIT: usize = 10;
+pub(crate) const HITCH_ADAPT_WAIT: usize = 11;
+pub(crate) const HITCH_SUBMIT_WAIT: usize = 12;
+pub(crate) const HITCH_PRESENT_ENTRY: usize = 13;
+pub(crate) const HITCH_RELEASE_HELD: usize = 14;
+pub(crate) const HITCH_PRESENT_LOCK: usize = 15;
+pub(crate) const HITCH_PRESENT_COPY: usize = 16;
+pub const HITCH_TITLE_FENCE_WAIT: usize = 17;
+pub const HITCH_PRESENT_ENTRY_LOCK: usize = 18;
+pub const HITCH_SUBMIT_POST: usize = 19;
+static HITCH_US: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
 
 /// `LARP_PREP_BREAKDOWN=1`：提交准备各阶段微秒统计（默认关闭，仅一次 `OnceLock` 判断）。
 fn prep_breakdown_enabled() -> bool {
@@ -1812,16 +1834,18 @@ fn prep_breakdown_to(bd: &mut Option<PrepBreakdown>, phase: Option<usize>) {
     }
 }
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUB_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// 最近 8 帧慢 Present（>55ms）滑动位图，任意 8 帧内出现 >= 2 次慢 Present 即触发 15ms 超时排空熔断，
 /// 彻底覆盖连续慢帧及 2x/3x/4x/6x 各种“1 慢 + N 快”周期性雪崩，同时避免重度场景误触。
 static PRESENT_SLOW_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[inline]
-pub(crate) fn note_hitch_us(slot: usize, us: u64) {
+pub fn note_hitch_us(slot: usize, us: u64) {
     if us > 0 && hitch_threshold_us() != 0 {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
     }
 }
+
 
 fn hitch_threshold_us() -> u64 {
     static THRESH: OnceLock<u64> = OnceLock::new();
@@ -2384,6 +2408,7 @@ const DIRTY_SCRATCH: u16 = 1 << 10;
 const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
+const DIRTY_OPEN_USES: u16 = 1 << 14;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -3340,13 +3365,31 @@ struct Chunk {
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
 
-/// Upload chunks handed out front to back: the chunks (each with its
-/// bytes), the one in use and the bytes used in it.
+/// Upload chunks in allocation order. Only the last chunk accepts new writes.
+/// Its free range lies between 256-byte-aligned constants growing from the
+/// front and 16-byte-aligned table words growing from the back.
 #[derive(Default)]
 struct Scratch {
     chunks: Vec<(Chunk, u64)>,
-    current: usize,
-    used: u64,
+    free: std::ops::Range<u64>,
+}
+
+/// Both chunk sizes are multiples of 256. The front advances in steps of 256
+/// and the back retreats in steps of 16, so alternating requests need no
+/// padding between the two streams (ported from LSKiller patch 28).
+fn scratch_cut(free: &mut std::ops::Range<u64>, len: u64, align: u64) -> Option<u64> {
+    debug_assert!(matches!(align, 16 | 256) && len > 0 && len.is_multiple_of(align));
+    if len > free.end - free.start {
+        return None;
+    }
+    if align == 16 {
+        free.end -= len;
+        Some(free.end)
+    } else {
+        let at = free.start;
+        free.start += len;
+        Some(at)
+    }
 }
 
 // SAFETY: the chunk pointers are persistent mappings of upload buffers.
@@ -4318,6 +4361,9 @@ struct Deferred {
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
+    /// Layer-owned build scratch ordered by a UAV barrier on this recording.
+    /// All buffers, including any superseded by growth, also live in kept.
+    rt_scratch: Option<(u64, ID3D12Resource)>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
@@ -4442,6 +4488,7 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_ids,
+            rt_scratch,
             copies_held,
             held,
             refreshed,
@@ -4469,6 +4516,7 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
+        *rt_scratch = None;
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
@@ -11331,6 +11379,17 @@ impl Host {
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
         note_hitch_us(HITCH_PRE_PREP, (started - locked).as_micros() as u64);
+        {
+            static LAST_SUB_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now_ns = started.elapsed().as_nanos() as u64 + 1_000_000_000_000u64; // local monotonic from static below
+            let base_ns = SUB_CLOCK.get_or_init(|| started);
+            let now_us = base_ns.elapsed().as_micros() as u64;
+            let prev = LAST_SUB_END.swap(now_us, Ordering::Relaxed);
+            if prev != 0 && now_us >= prev {
+                note_hitch_us(HITCH_SUBMIT_POST, now_us - prev);
+            }
+            let _ = now_ns;
+        }
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -12664,7 +12723,7 @@ impl HostList {
         }
         if dirty & DIRTY_SCRATCH != 0 {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            (scratch.current, scratch.used) = (0, 0);
+            scratch.free = 0..0;
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
@@ -13615,6 +13674,23 @@ impl HostList {
         Some((buffer, offset, gpu, data))
     }
 
+    /// Take a previous build's scratch on this recording only if it fits
+    /// (LSKiller patch 31). A failed grow leaves the smaller buffer reusable.
+    pub(crate) fn take_rt_scratch(&self, bytes: u64) -> Option<(u64, ID3D12Resource)> {
+        let mut deferred = self.deferred();
+        if deferred.rt_scratch.as_ref()?.0 < bytes {
+            return None;
+        }
+        deferred.rt_scratch.take()
+    }
+
+    /// Records that the final barrier on this list orders `scratch` for all
+    /// builds that used it, keeping it alive even after later growth.
+    pub(crate) fn ordered_rt_scratch(&self, capacity: u64, scratch: ID3D12Resource) {
+        self.keep(&scratch);
+        self.deferred().rt_scratch = Some((capacity, scratch));
+    }
+
     /// Compact 16-byte aligned scratch allocation for raw `u32` table lists
     /// read through a whole-chunk `ByteAddressBuffer` SRV (`State::place`).
     /// Cuts scratch consumption for small 1–16 word table lists by up to 16×,
@@ -13649,15 +13725,11 @@ impl HostList {
             self.deferred().hold_upload(buffer, len);
             return Some((place, gpu, data));
         }
-        // Align `s.used` up to `align` when a 256-byte allocation follows a 16-byte one.
-        let mut at = s.used.next_multiple_of(align);
-        // The chunk in use while `len` fits in what is left of it, else the
-        // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
-            (s.current, s.used) = (s.current + 1, 0);
-            at = 0;
-        }
-        if s.current == s.chunks.len() {
+        // Pack 256-byte constants from the front and 16-byte table words
+        // from the back of the last chunk (LSKiller patch 28).
+        let at = if let Some(at) = scratch_cut(&mut s.free, len, align) {
+            at
+        } else {
             let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
                 SCRATCH_FIRST
             } else {
@@ -13665,12 +13737,12 @@ impl HostList {
             };
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
-            s.used = 0;
-            at = 0;
-        }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        s.used = at + len;
-        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+            s.free = 0..size;
+            scratch_cut(&mut s.free, len, align)?
+        };
+        let last = s.chunks.last().expect("scratch chunk just pushed");
+        let (data, gpu) = (last.0.data, last.0.gpu);
+        let place = place.then(|| (lent(&last.0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
@@ -13872,6 +13944,7 @@ impl HostList {
         }
         d.open_uses.push(object.clone());
         drop(d);
+        self.mark_dirty(DIRTY_OPEN_USES);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
         true
@@ -13888,6 +13961,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.has_dirty(DIRTY_OPEN_USES) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -14044,7 +14120,7 @@ impl HostList {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
+        let has_copies = {
             let mut deferred = self.deferred();
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
@@ -14060,7 +14136,8 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-        }
+            !deferred.copies.is_empty()
+        };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
@@ -14071,6 +14148,7 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if has_copies {
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -14266,6 +14344,7 @@ impl HostList {
             };
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        }
         }
     }
 }
@@ -15444,6 +15523,16 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    inflight_wait_ms = format_args!("{:.1}", h_us[HITCH_INFLIGHT_WAIT] as f64 / 1e3),
+                    adapt_wait_ms = format_args!("{:.1}", h_us[HITCH_ADAPT_WAIT] as f64 / 1e3),
+                    submit_wait_ms = format_args!("{:.1}", h_us[HITCH_SUBMIT_WAIT] as f64 / 1e3),
+                    present_entry_ms = format_args!("{:.1}", h_us[HITCH_PRESENT_ENTRY] as f64 / 1e3),
+                    release_held_ms = format_args!("{:.1}", h_us[HITCH_RELEASE_HELD] as f64 / 1e3),
+                    present_lock_ms = format_args!("{:.1}", h_us[HITCH_PRESENT_LOCK] as f64 / 1e3),
+                    present_copy_ms = format_args!("{:.1}", h_us[HITCH_PRESENT_COPY] as f64 / 1e3),
+                    title_fence_ms = format_args!("{:.1}", h_us[HITCH_TITLE_FENCE_WAIT] as f64 / 1e3),
+                    entry_lock_ms = format_args!("{:.1}", h_us[HITCH_PRESENT_ENTRY_LOCK] as f64 / 1e3),
+                    post_submit_ms = format_args!("{:.1}", h_us[HITCH_SUBMIT_POST] as f64 / 1e3),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
@@ -15575,7 +15664,6 @@ impl Meter {
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
-        crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
@@ -15611,9 +15699,7 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
-            mip_early::line();
             crate::rt::coalesce_line();
-            crate::shadow::first_retry::line();
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
@@ -15642,6 +15728,9 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::submitahead::line(frames);
+            crate::shadow::object_direct_line(frames);
+            mip_early::line();
+            crate::shadow::first_retry::line();
             crate::reflex::line();
             crate::antilag::line();
             #[cfg(feature = "diagnostics")]
@@ -15786,6 +15875,16 @@ impl Meter {
                 }
             }
         }
+        // Cross-thread SetWindowTextW every second stalls the title's window thread and DWM on a real desktop.
+        static CAPTION_ON: OnceLock<bool> = OnceLock::new();
+        let caption_on = *CAPTION_ON.get_or_init(|| {
+            std::env::var("LARP_WINDOW_CAPTION")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "on" | "ON" | "true" | "TRUE"))
+        });
+        if !caption_on {
+            return;
+        }
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -15877,7 +15976,9 @@ impl Host {
                 );
             }
         }
+        let plock_t0 = std::time::Instant::now();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        note_hitch_us(HITCH_PRESENT_LOCK, plock_t0.elapsed().as_micros() as u64);
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -15948,6 +16049,7 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
+        let copy_prep_t0 = std::time::Instant::now();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
@@ -15965,17 +16067,14 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let copy_body_t0 = std::time::Instant::now();
             let slot = if late() && !read_now {
                 // 可选的在途 Present 帧数上限（LARP_PRESENT_MAX_INFLIGHT=1..4），
                 // 并带有 Present 雪崩熔断：当连续 2 帧 Present 耗时 > 20ms 时，临时收紧为 1 帧在途
                 // （带 45ms 硬超时兜底，绝不死锁），强行排空图形队列、打断外挂 XeFG 3x 的 present_ms 正反馈递增。
                 static MAX_INFLIGHT: OnceLock<Option<usize>> = OnceLock::new();
-                let max_inflight = *MAX_INFLIGHT.get_or_init(|| {
-                    std::env::var("LARP_PRESENT_MAX_INFLIGHT")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .filter(|&n| n >= 1)
-                });
+                let max_inflight = *MAX_INFLIGHT
+                    .get_or_init(|| parse_max_inflight(std::env::var("LARP_PRESENT_MAX_INFLIGHT").ok().as_deref()));
                 let mut finished = FINISHED.load(Ordering::Acquire);
                 if let Some(base_limit) = max_inflight {
                     let mut pending: Vec<u64> = p
@@ -15986,10 +16085,13 @@ impl Host {
                     if pending.len() >= base_limit {
                         pending.sort_unstable();
                         let target = pending[pending.len() - base_limit];
+                        let inflight_t0 = std::time::Instant::now();
                         relay_wait(10, |_| FINISHED.load(Ordering::Acquire) >= target);
+                        note_hitch_us(HITCH_INFLIGHT_WAIT, inflight_t0.elapsed().as_micros() as u64);
                         finished = FINISHED.load(Ordering::Acquire);
                     }
                 }
+                note_hitch_us(HITCH_PRESENT_ENTRY_LOCK, copy_prep_t0.elapsed().as_micros() as u64);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -16136,7 +16238,7 @@ impl Host {
             if adapt_on && prev_flown != 0 && should_drain_present(cooldown, slow_mask, prev_draws, cur_draws) {
                 let wait_t0 = std::time::Instant::now();
                 let is_surge = (prev_draws < 2500 && cur_draws >= 4500)
-                    || (cur_draws >= 6500 && cur_draws >= prev_draws.saturating_add(3000));
+                    || (prev_draws < 3500 && cur_draws >= 8500);
                 let bound_ms = if is_surge { 35 } else { 20 };
                 let deadline = wait_t0 + std::time::Duration::from_millis(bound_ms);
                 let mut line_guard = line();
@@ -16155,6 +16257,7 @@ impl Host {
                 }
                 let drained = FINISHED.load(Ordering::Acquire) >= prev_flown;
                 drop(line_guard);
+                note_hitch_us(HITCH_ADAPT_WAIT, wait_t0.elapsed().as_micros() as u64);
                 PRESENT_SLOW_MASK.store(0, Ordering::Relaxed);
                 ADAPT_COOLDOWN.store(16, Ordering::Relaxed);
                 tracing::debug!(
@@ -16183,6 +16286,7 @@ impl Host {
                     crate::antilag::frame_type(false);
                 }
                 let (sync_interval, flags) = present_params();
+                note_hitch_us(HITCH_PRESENT_COPY, copy_body_t0.elapsed().as_micros() as u64);
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 let present_us = present_t0.elapsed().as_micros() as u64;
@@ -18775,6 +18879,43 @@ mod mips_sync_tests {
     }
 
     #[test]
+    fn max_inflight_defaults_to_three_and_honors_explicit_off() {
+        assert_eq!(super::parse_max_inflight(None), Some(3));
+        assert_eq!(super::parse_max_inflight(Some("")), Some(3));
+        assert_eq!(super::parse_max_inflight(Some("2")), Some(2));
+        assert_eq!(super::parse_max_inflight(Some("4")), Some(4));
+        assert_eq!(super::parse_max_inflight(Some("0")), None);
+        assert_eq!(super::parse_max_inflight(Some("off")), None);
+    }
+
+    #[test]
+    fn scratch_streams_meet_exactly_and_preserve_alignment() {
+        use super::{SCRATCH_CHUNK, SCRATCH_FIRST, scratch_cut};
+        for size in [SCRATCH_FIRST, SCRATCH_CHUNK] {
+            let mut range = 0..size;
+            assert_eq!(scratch_cut(&mut range, 16, 16), Some(size - 16));
+            assert_eq!(scratch_cut(&mut range, 256, 256), Some(0));
+            assert_eq!(scratch_cut(&mut range, size - 512, 256), Some(256));
+            assert_eq!(scratch_cut(&mut range, 256, 256), None);
+            assert_eq!(range, size - 256..size - 16);
+            assert_eq!(scratch_cut(&mut range, 240, 16), Some(size - 256));
+            assert!(range.is_empty());
+            assert_eq!(scratch_cut(&mut range, 16, 16), None);
+        }
+        for mask in 0..2048 {
+            let mut free = 0..4096;
+            for step in 0..12 {
+                let align = if mask & (1 << step) == 0 { 256 } else { 16 };
+                let len = align * (1 + step % 3);
+                if let Some(at) = scratch_cut(&mut free, len, align) {
+                    assert_eq!(at % align, 0);
+                    assert!(at + len <= 4096);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fence_settled_returns_once_fence_reaches_target_without_draining_newer_flights() {
         assert!(super::fence_settled(10, 10, false, true));
         assert!(super::fence_settled(12, 10, false, false));
@@ -18793,6 +18934,8 @@ mod mips_sync_tests {
         // Scene surge: 2,737 -> 9,066 draws must trigger even during cooldown.
         assert!(super::should_drain_present(0, 0, 2737, 9066));
         assert!(super::should_drain_present(10, 0, 2737, 9066));
+        // Camera panning surge (6,500 -> 10,220 draws) must not drain on Present.
+        assert!(!super::should_drain_present(0, 0, 6500, 10220));
         // Steady heavy-scene +2,000 draw variation must not trigger.
         assert!(!super::should_drain_present(0, 0, 6000, 8000));
     }

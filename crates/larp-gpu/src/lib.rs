@@ -95,6 +95,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+pub use host::{HITCH_TITLE_FENCE_WAIT, note_hitch_us};
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

@@ -738,11 +738,19 @@ static OPS: Mutex<OpsQueue> = Mutex::new(OpsQueue {
 });
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).batch.extend(ops);
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    q.batch.extend(ops);
+    OPS_NONEMPTY.store(!q.batch.is_empty(), std::sync::atomic::Ordering::Release);
 }
+
+static OPS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
+    if !OPS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        crate::host::mip_early::prepare();
+        return (Vec::new(), UploadTicket::empty());
+    }
     let budget = mips_frame_max();
     let frame = crate::frame::current();
     let unlimited = budget == usize::MAX || crate::pipeline::holding_input();
@@ -752,17 +760,20 @@ pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
             q.frame = frame;
             q.shows_taken = 0;
         }
-        if unlimited {
-            let (taken, ticket) = q.batch.take();
-            let count = taken.iter().filter(|op| matches!(op, Op::Shows { .. })).count();
-            q.shows_taken = q.shows_taken.saturating_add(count);
-            (taken, ticket)
+        let (taken, ticket) = if unlimited {
+            q.batch.take()
         } else {
             let max_shows = budget.saturating_sub(q.shows_taken);
             let (taken, count, ticket) = q.batch.take_budgeted(max_shows);
             q.shows_taken = q.shows_taken.saturating_add(count);
             (taken, ticket)
+        };
+        OPS_NONEMPTY.store(!q.batch.is_empty(), std::sync::atomic::Ordering::Release);
+        let count = taken.iter().filter(|op| matches!(op, Op::Shows { .. })).count();
+        if unlimited {
+            q.shows_taken = q.shows_taken.saturating_add(count);
         }
+        (taken, ticket)
     };
     crate::host::mip_early::prepare();
     (ops, ticket)
@@ -2103,6 +2114,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let deferrable = crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
     ops.push(Op::Shows { handle, hosted, deferrable });
     queued.batch.extend(ops);
+    OPS_NONEMPTY.store(!queued.batch.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2902,6 +2914,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
                 queued.batch.extend(upload.into_iter().chain([Op::Shows { handle, hosted, deferrable: false }]));
+                OPS_NONEMPTY.store(!queued.batch.is_empty(), std::sync::atomic::Ordering::Release);
             }
         }
         handle

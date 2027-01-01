@@ -430,6 +430,10 @@ impl Batch {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty() && self.offers.is_empty()
+    }
+
     fn maybe_offer(&mut self) {
         if !enabled() || WORKER.get().and_then(Option::as_ref).is_none() {
             return;
@@ -967,6 +971,10 @@ fn remap_and_validate_ready_indices(
 }
 
 impl Ticket {
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
     pub(super) fn adopt(
         self,
         ops: &mut [Op],

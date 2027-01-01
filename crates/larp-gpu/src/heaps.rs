@@ -473,17 +473,29 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
+/// Sweep upload heaps at most once every 5 seconds so the Present thread
+/// does not pay `QueryVideoMemoryInfo` + `POOLS` lock on every 1-second frame tick.
+const HEAP_SWEEP_MS: u64 = 5_000;
+static LAST_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Trim one cold spare per tick, or all empty uploads under memory pressure.
+/// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
+    let now = crate::host::now_ms();
+    let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < HEAP_SWEEP_MS {
+        return;
+    }
+    LAST_SWEEP_MS.store(now, Ordering::Relaxed);
     let pressure = crate::host::host().and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
         return;
     }
-    let now = crate::host::now_ms();
     let mut retired = Vec::new();
     {
         let mut pools = pools();
@@ -508,22 +520,56 @@ pub(crate) fn second() {
 fn retire_uploads(heaps: Vec<Heap>) {
     use std::sync::{OnceLock, mpsc};
     static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
+    static OVERFLOW: std::sync::Mutex<Vec<Heap>> = std::sync::Mutex::new(Vec::new());
+    let release_all = |mut batch: Vec<Heap>| {
+        for heap in batch.drain(..) {
+            release(Kind::Upload, Some(heap));
+        }
+        let extra = {
+            let mut ov = OVERFLOW.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *ov)
+        };
+        for heap in extra {
             release(Kind::Upload, Some(heap));
         }
     };
     let worker = REAPER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(4);
         std::thread::Builder::new().name("larp-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    release_all(batch);
+                }
+            }).ok().map(|_| tx)
     });
     match worker {
         Some(tx) => match tx.try_send(heaps) {
             Ok(()) => {}
-            Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) => release_all(batch),
+            Err(mpsc::TrySendError::Full(batch)) => {
+                // Never block the Present thread releasing 128 MiB D3D12 heaps
+                // and never call `release` synchronously here; queue for reaper.
+                OVERFLOW.lock().unwrap_or_else(|e| e.into_inner()).extend(batch);
+            }
+            Err(mpsc::TrySendError::Disconnected(batch)) => {
+                // Reaper thread gone: defer release onto a detached worker thread.
+                let _ = std::thread::Builder::new()
+                    .name("larp-upload-release-orphan".into())
+                    .spawn(move || {
+                        for heap in batch {
+                            release(Kind::Upload, Some(heap));
+                        }
+                    });
+            }
         },
-        None => release_all(heaps),
+        None => {
+            let _ = std::thread::Builder::new()
+                .name("larp-upload-release-init".into())
+                .spawn(move || {
+                    for heap in heaps {
+                        release(Kind::Upload, Some(heap));
+                    }
+                });
+        }
     }
 }
 
@@ -780,7 +826,7 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 }
 
 fn should_trim_card_spares(urgent: bool, used: u64, target: u64, budget: u64) -> bool {
-    urgent || used > budget || used >= target.saturating_sub(256 << 20)
+    urgent || used > budget || used >= target.saturating_sub(1536 << 20)
 }
 
 /// Releases cold, fully empty DEFAULT card heaps (`Card`, `CardTilesFixed`,
@@ -817,10 +863,15 @@ pub(crate) fn trim_idle_card_spare() {
                     if let Some(h) = slot.take() {
                         released.push((kind, h));
                     }
-                    if !urgent {
+                    // Reclaim up to 4 cold empty heaps per 1 s pass so spare
+                    // empty heaps never swell to ~1 GB ahead of WDDM pressure.
+                    if !urgent && released.len() >= 4 {
                         break;
                     }
                 }
+            }
+            if !urgent && released.len() >= 4 {
+                break;
             }
         }
     }
@@ -866,8 +917,8 @@ mod tests {
         assert_eq!(CARD_KINDS, [Kind::Card, Kind::CardTilesFixed, Kind::CardRt]);
         let budget = 16u64 << 30;
         let target = budget - (512 << 20);
-        assert!(!should_trim_card_spares(false, target - (257 << 20), target, budget));
-        assert!(should_trim_card_spares(false, target - (256 << 20), target, budget));
+        assert!(!should_trim_card_spares(false, target - (1537 << 20), target, budget));
+        assert!(should_trim_card_spares(false, target - (1536 << 20), target, budget));
         assert!(should_trim_card_spares(false, budget + 1, target, budget));
         assert!(should_trim_card_spares(true, 0, target, budget));
     }

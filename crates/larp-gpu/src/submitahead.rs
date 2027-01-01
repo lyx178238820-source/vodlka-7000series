@@ -49,17 +49,20 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+/// Whether `LARP_SUBMIT_AHEAD` enables offloading title queue submissions.
+/// Default ON (opt-out): unset or `1`/`on`/`true` enables it; `0`/`off`/`false`/`no` disables it.
+fn parse_submit_ahead(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether `LARP_SUBMIT_AHEAD` is active (default on).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !parse_submit_ahead(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref()) {
             return false;
         }
         if !crate::host::late() {
@@ -228,8 +231,12 @@ fn wait_all(why: Drain) {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
+    let waited_us = began.elapsed().as_micros() as u64;
+    if matches!(why, Drain::Present) {
+        crate::host::note_hitch_us(crate::host::HITCH_SUBMIT_WAIT, waited_us);
+    }
     add(DRAINS + 2 * why as usize, 1);
-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    add(DRAINS + 2 * why as usize + 1, waited_us);
 }
 
 fn run(work: Work) {
@@ -324,21 +331,19 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, parse_submit_ahead, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
+    fn submit_ahead_is_default_on_and_accepts_explicit_off() {
+        assert!(parse_submit_ahead(None));
+        assert!(parse_submit_ahead(Some("")));
+        assert!(parse_submit_ahead(Some("1")));
+        assert!(parse_submit_ahead(Some(" on ")));
+        assert!(parse_submit_ahead(Some("TRUE")));
+        for off in ["0", "off", "FALSE", "no", " Off "] {
+            assert!(!parse_submit_ahead(Some(off)), "{off}");
+        }
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

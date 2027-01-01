@@ -1105,6 +1105,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let entry_t0 = std::time::Instant::now();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1116,6 +1117,7 @@ extern "system" fn present(
     // The present is sent ahead too: what waits for a value a flight will
     // write runs behind that flight, and nothing is settled here; what a
     // queue holds runs in its own order before anything is forced.
+    let rel_t0 = std::time::Instant::now();
     if crate::host::late() {
         release_held(false, Releaser::Present);
     }
@@ -1138,6 +1140,7 @@ extern "system" fn present(
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
+    crate::host::note_hitch_us(crate::host::HITCH_RELEASE_HELD, rel_t0.elapsed().as_micros() as u64);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1203,6 +1206,7 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
+            crate::host::note_hitch_us(crate::host::HITCH_PRESENT_ENTRY, entry_t0.elapsed().as_micros() as u64);
             let reflex = crate::reflex::present_begin();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_end(reflex);

@@ -113,6 +113,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+    let block_t0 = std::time::Instant::now();
         let woken = unsafe {
             larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
         };
@@ -134,6 +135,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
                     "hook: title fence wait counters"
                 );
             }
+            larp_gpu::note_hitch_us(larp_gpu::HITCH_TITLE_FENCE_WAIT, block_t0.elapsed().as_micros() as u64);
             return;
         }
         if !woken {

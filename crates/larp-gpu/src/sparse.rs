@@ -382,13 +382,15 @@ impl Sparse {
                 };
                 let missing = (first..=last).filter(|c| !entry.chunks.contains_key(c)).count();
                 if missing <= spares.len() {
+                    let mut available = spares.into_iter();
                     for c in first..=last {
                         if let Some(k) = entry.chunks.get_mut(&c) {
                             k.users += 1;
                             k.idle_at = None;
                             continue;
                         }
-                        let tiles = spares.pop().expect("pre-allocated tile chunk");
+                        // Keep heap tile order so coalesce_runs joins adjacent runs (LSKiller patch 29).
+                        let tiles = available.next().expect("pre-allocated tile chunk");
                         entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                         to_map.insert((self.id, c));
                         HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
@@ -397,12 +399,13 @@ impl Sparse {
                         URGENT.store(true, Ordering::Release);
                     }
                     drop(r);
-                    drop(spares);
+                    drop(available);
                     return Some(Span { sparse: self.clone(), first, last });
                 }
                 missing - spares.len()
             };
             match crate::heaps::tiles_many(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk, need) {
+                Some(tiles) if spares.is_empty() => spares = tiles,
                 Some(tiles) => spares.extend(tiles),
                 None => {
                     drop(spares);

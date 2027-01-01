@@ -1987,9 +1987,15 @@ fn make_ahead() {
     }
 }
 
+static QUEUE_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let r = f(q);
+    let nonempty = !q.uploads.is_empty() || !q.mirrors.is_empty() || !q.unbind.is_empty() || !q.remakes.is_empty();
+    QUEUE_NONEMPTY.store(nonempty, Release);
+    r
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -4710,6 +4716,9 @@ pub(crate) fn take() -> Option<Drained> {
     // the texture thread has not reached, and waits for the one it is in.
     if filled_on() {
         filled_watch();
+    }
+    if !QUEUE_NONEMPTY.load(Acquire) {
+        return None;
     }
     let (pending, mirrors, unbind, remakes) = loop {
         let taken = with_queue(|q| {

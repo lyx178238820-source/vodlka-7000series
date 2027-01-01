@@ -1696,20 +1696,33 @@ fn build_live_hash_table(pairs: &[(u64, u64, u32)]) -> (Vec<u64>, Vec<u32>, u32)
     (table, offsets, slots)
 }
 
+fn room_for_live_table(cap: u64, used: u64) -> bool {
+    cap.saturating_sub(used) >= live_table_layout(0, 0).1
+}
+
+/// Carves `total` bytes from `cur`; once the remaining tail is too small for
+/// another minimal table, releases `LIVE_SLAB`'s `Arc` immediately so the full
+/// slab can be freed as soon as its last command list finishes (LSKiller patch 25).
+fn take_live_slice(cur: &mut Option<LiveSlabCursor>, total: u64) -> Option<(Arc<LiveSlab>, u64)> {
+    let c = cur.as_mut()?;
+    let end = c.used.checked_add(total)?;
+    if end > c.slab.cap {
+        return None;
+    }
+    let at = c.used;
+    let slab = c.slab.clone();
+    c.used = end;
+    if !room_for_live_table(c.slab.cap, end) {
+        *cur = None;
+    }
+    Some((slab, at))
+}
+
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
     let existing = {
         let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-        cur.as_mut().and_then(|c| {
-            let end = c.used.checked_add(total)?;
-            if end <= c.slab.cap {
-                let at = c.used;
-                c.used = end;
-                Some((c.slab.clone(), at))
-            } else {
-                None
-            }
-        })
+        take_live_slice(&mut cur, total)
     };
     let (slab, slice_at) = match existing {
         Some(pair) => pair,
@@ -1725,7 +1738,8 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
             let old = {
                 let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
+                let next = room_for_live_table(cap, total).then(|| LiveSlabCursor { slab: slab.clone(), used: total });
+                std::mem::replace(&mut *cur, next)
             };
             drop(old);
             (slab, 0)
@@ -5553,8 +5567,12 @@ fn record_prepared_chunk_on(
     } else {
         total_layer_scratch
     };
+    let mut capacity = alloc_scratch;
     let scratch = if alloc_scratch == 0 {
         None
+    } else if let Some((bytes, reused)) = l.take_rt_scratch(alloc_scratch) {
+        capacity = bytes;
+        Some(reused)
     } else {
         SCRATCH_MOST.fetch_max(alloc_scratch, Ordering::Relaxed);
         match buffer(alloc_scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") {
@@ -5752,8 +5770,10 @@ fn record_prepared_chunk_on(
         }
     }
     give_sizes(l, &chunk, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some(scratch) = scratch {
+        // The final barrier above orders this chunk's layer-owned scratch in
+        // both global and scoped modes (LSKiller patch 31). Never lend title scratch.
+        l.ordered_rt_scratch(capacity, scratch);
     }
     if passes {
         // Our passes set the compute root signature and pipeline.
@@ -6346,7 +6366,7 @@ fn compact_most(pressure: bool) -> usize {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     LIMIT
         .get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok())
-        .unwrap_or(if pressure { 256 } else { 64 })
+        .unwrap_or(if pressure { 16 } else { 4 })
 }
 
 fn rt_compact_pressure(figures: Option<crate::cardmem::Figures>) -> bool {

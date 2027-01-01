@@ -379,3 +379,74 @@ PengVIn 在 Linux 上的性能主要来自三项 Linux/开源驱动专属能力�
 | `r83_ultra_code_opt` | `INFLIGHT=3` + `VRS=0` + `ASYNC=0` | `31.46` | `18.05` | `32.3 ms` | `177.2 ms` | `10` | `22.83` | ~11.2–11.5 GB，`hit_rate=100%` |
 | `r90_ultra_submit_ahead` | 上述代码重写 + `SUBMIT_AHEAD=1`（80s） | `30.92` | `19.60` | `32.4 ms` | `183.4 ms` | `6` | `22.54`（0 卡顿） | ~11.3 GB，`hit_rate=100%` |
 | `r91_ultra_final_confirm` | 同上最终配置（**120s 长稳态**） | **`32.03`** | **`20.85`（较基线 +51.6%）** | **`31.6 ms`** | **`142.4 ms`** | 14（集中于 70–100s 镜头甩动区间） | `22.41` | ~11.0–11.2 GB，`moved=0`，`hit_rate=100%` |
+
+## LSKiller/rdna-input-vram VRAM / RT / Scratch 补丁移植（r93，2027-01-01）
+
+移植自 [`LSKiller/rdna-input-vram`](https://github.com/LSKiller/rdna-input-vram)（均在运行时层，`larp-shader/` 零改动，PSO `hit_rate=100.0%`）：
+1. **Patch 31 — DXR 构建层内 Scratch 按录制列表复用**：`Deferred::rt_scratch` 缓存当前列表经 UAV 屏障排序过的 scratch；`record_prepared_chunk_on` 先尝试 `take_rt_scratch(alloc_scratch)`，用毕经 `ordered_rt_scratch(capacity, scratch)` 归还并保持 `keep`，避免同列表多次 BLAS/TLAS 构建重复开辟大块显存。
+2. **Patch 28 — 列表 Scratch 双端相向紧凑打包**：`Scratch` 改为 `free: Range<u64>` + `scratch_cut`（256B 对齐常量自前端增长，16B 对齐表字自后端回退），消除常量与 16B 表交错时 4 MiB 块内大量尾部空洞（对照测试 `scratch_streams_meet_exactly_and_preserve_alignment`）。
+3. **Patch 29 — 稀疏瓦片分配保持堆顺序**：`Sparse::span` 由 `spares.pop()`（逆序）改为 `spares.into_iter().next()`（正序），并在 `spares` 为空时直接接收 `tiles` 而非 `extend`，使连续块落在同一堆相邻偏移、`coalesce_runs` 合并为单个映射区域。
+4. **Patch 25 — 光追实时表 Slab 用满即脱手**：`take_live_slice` 在剩余尾部不足一张最小表时立即把 `LIVE_SLAB` 置为 `None`，使整块 Slab 只随最后引用它的列表结束而释放，不被静态游标持续钉在显存里。
+
+### 与 r92 同口径对比（全极高画质，隐藏桌面 `-MoveCamera`）
+- 同取进入大世界后的 **后 10 个非菜单 5 秒窗口**（避开菜单 60 fps 污染）：
+  - `r92`：平均 `26.80 fps`，平均 P99 `49.2 ms`（1% Low `20.33 fps`）。
+  - `r93`：平均 `26.69 fps`（持平），平均 P99 **`46.1 ms`（1% Low `21.71 fps`，+6.8%）**。
+- 帧间平滑度：后段多个窗口 `P99` 降到 `40.4–42.2 ms`、`change from one to the next` 中位 `0.5–0.9 ms`、95% 变化 `2.5–4.2 ms`（极平滑）。
+- 显存：`card_mb` 稳定在 `12,552–12,623 MB`，`level=0`、`moved=0`、`kept_mb` 稳定在 `505 MB`，PSO 命中率 `100.0%`。
+
+### r94 (`r94_ultra_cache_reuse`) — 跨帧 RT Buffer 池化实验（负收益，已回滚至 r93）
+- **实验内容**：在 `host.rs` 新增跨命令列表/跨帧的 `RT_SCRATCH_SPARE`（上限 16 MiB）与 `rt_uav_recycle`，并将 `rt_scratch`、解码输入缓冲（`decoded inputs`）和实例缓冲（`ray tracing instances`）统一放入该池复用，外加 `PostBuildSpare`（1 MiB 系统内存池）与 64/256 KiB 尺寸对齐桶。
+- **隐藏桌面极高画质实测结果（RX 7900 XT，90s `-MoveCamera`）**：
+  1. `RayTracing` 显存池占用从 `r93` 的 **448 MB 暴增至 857 MB（+409 MB）**：跨帧缓存 `placed ID3D12Resource` 钉住了十余个 `Kind::CardRt`（每个 32 MiB）堆无法释放归还 Windows，导致 `free_in_layer_heaps_mb` 从 `979 MB` 跌至 `373 MB`，`card_free_mb` 从 `177 MB` 跌至 `32 MB`。
+  2. 1% Low / P99 明显变差：`times between presents` 末尾稳态窗口 P99 从 `r93` 的 `40.4–41.5 ms`（极个别 46–59 ms）恶化为连续的 **`62.9 / 71.9 / 72.6 ms`**，帧间抖动 `change median` 从 `0.6–0.7 ms` 升至 `1.1–2.3 ms`，65–73 ms 微卡顿密集出现。
+  3. 测试后段发生 **GPU 图形队列停顿（fence=18708, sub=17880，`[mesh ...]` 管线列表）**：卡在等待 `done=18707 / target=18708` 超过 30 秒触发 `LARP_CARD_WAIT_BOUND_S` 超时（未触发 TDR 但画面冻结）。
+- **根因与铁律**：
+  - **严禁跨帧/跨命令列表池化 `Kind::CardRt` 的 placed `ID3D12Resource`**。`CardRt` 小堆（32 MiB）的回收依赖“整堆所有 piece 同时空闲”才能归还系统；池里随便留一个几 KB–几 MB 的旧缓冲就会永久钉住整块 32 MiB 堆，造成显存碎片化与堆保留量倍增。
+  - 跨列表/跨队列复用 UAV 缓冲还会破坏原有基于单列表录制局部性（recording-local）建立的屏障与生命周期假设。
+  - **保留 `r93` 的录制局部 `Deferred::rt_scratch`（LSKiller Patch 31）+ 双端 Scratch 打包（Patch 28）** 是安全且有收益的边界。
+
+### r95–r97 CPU 提交与延迟列表（Deferred Lists / Thin Lists）排查与优化（正收益已部署）
+- **`LARP_PREP_BREAKDOWN=1` 7 阶段剖析结论**：`submit-ahead` 线程每帧提交准备耗时 5–7 ms，其中 `Execute`（真正调用 D3D12 `ExecuteCommandLists`）仅 `0.40–0.50 ms`，绝大部分在 `Send`（`pieces_send`/`texture_send`/`small_send`/`heap_send` 与各列表遍历，1.6–3.8 ms）和 `Preludes`（0.9–1.1 ms）。即便关闭 `LARP_SUBMIT_AHEAD`（`r96b_no_submitahead`），1% Low 反而更差（`19.75 fps` vs `r93` `21.71 fps`，`mean_thin` 从 `6.42` 升至 `7.33 ms`），证明 **`LARP_SUBMIT_AHEAD=1` 必须保持开启**。
+- **严禁开启的参数（负收益 / 已证实踩坑）**：
+  - `LARP_OPT_RELEASE_HELD=1` + `LARP_VIEW_STRIPES=1`（`r96a`）：非阻塞 `RELEASING` 锁反复 RECHECK 重跑 + 64 分片开销导致 P99 暴涨至 `60.3 ms`（`1%Low` 跌至 `16.58 fps`）。
+  - `LARP_DEFER_LISTS=auto`（`r98`）：自适应控制器在 7800X3D 上几乎判定 `ours=false`（`score_ours_over_titles=0.992`），且在测试末尾触发图形队列 30s 停顿（`target=23371, done=23370`）。
+- **保留的 `r95` 干净无显存风险优化（已合入代码）**：
+  1. `list/thin.rs`：列表完成时立即 `notify_all()`（先于 COM `Release()` 清理，并行释放引用）+ 有界自旋 `48 -> 256`。
+  2. `host.rs`：`DIRTY_OPEN_USES` 脏标记，`take_open_uses` 在无 open-lock 缓冲时免 `deferred` 锁；`run_deferred` 在无 `copies` 时跳过二次加锁。
+  3. `texevents.rs`：`QUEUE_NONEMPTY` 原子标记，`texevents::take()` 空队列零加锁直接返回。
+  4. `mips.rs` + `host/mip_early.rs`：`OPS_NONEMPTY` 原子标记，`mips::take()` 空队列零加锁直接返回。
+- **关键突破：`LARP_DEFER_LISTS` 默认改为关闭（`r97`）**：
+  - 原默认开启会拉起 `LARP_THIN_THREADS=6` 个 `ABOVE_NORMAL` 优先级的 `larp-list-*` 翻译线程，与 8 个 `subrender` 渲染线程在 8C/16T（7800X3D）上争抢 SMT 逻辑核，导致每次提交在 `thin_submitted()` 中阻塞等待 `6–12 ms` 的 `thin_wait_ms`。
+  - 默认关闭（可通过 `LARP_DEFER_LISTS=1` 显式开启，`auto` 不推荐）并在 `launcher-config.json` 同步 `"LARP_DEFER_LISTS": "0"` 后实测（`r96c` / `r97`，Full Ultra 极高画质，`LarpHiddenBench` 90s `-MoveCamera`）：
+    - `thin_wait_ms` 恒为 **`0.0 ms`**（彻底消除 6–12 ms 等待）；
+    - `r97` 中位帧时间降至 **`32.24 ms`（中位 31.0 FPS）**，整段平均帧率升至 **`29.71 fps`**（`r93` 为 `36.69 ms` / ~27.5 FPS）；
+    - 显存占用 `card_mb` 从 `12,552–12,587 MB` 下降至 **`12,075–12,270 MB`（减少约 350–500 MB）**，`moved=0`，`level=0`，`pipelines=14428`（PSO 命中率 100%），`r96c` 无停顿且全程仅 4 次世界内卡顿（`P99 47.2 ms`）。
+
+
+## `r99` — 4× XeFG 下每秒 1 次卡顿（1% Low 掉到 9–12 fps）的根因修复（保留 4×，不改 OptiScaler.ini）
+
+- **现象**：前台开启 OptiScaler `dlssg-to-xefg` `InterpolationCount = 3`（4×）后，局内每 ~1.01s 固定出现一次 `dt_ms = 67–116 ms` 尖峰，1% Low 跌到 9–12 fps；而隐藏桌面测试因窗口非聚焦触发 `DLSS-G disabled: window not focused`，此前完全测不到帧生成开启时的卡顿。
+- **根因与修复（全部在 `vodka.exe` 本体，不动 `OptiScaler.ini`）**：
+  1. `crates/larp-gpu/src/heaps.rs`：`heaps::second()` 原先每 1s 在 Present 线程调 `QueryVideoMemoryInfo` 并锁 `POOLS` 清扫上传堆，且 `retire_uploads` 在 1 槽 channel 满时会在 Present 线程同步 `ID3D12Heap::Release()` 128 MiB 堆。修复：清扫周期改为 5s（`HEAP_SWEEP_MS = 5000`），channel 扩至 4 槽，`Full` 时放入 `OVERFLOW` 由后台 reaper 释放，`Disconnected`/`None` 也走独立后台线程释放，**Present 线程永不阻塞在释放 D3D12 堆上**。
+  2. `crates/larp-gpu/src/host.rs`：把 `object_direct_line` / `mip_early::line` / `first_retry::line` 从每 1s 写 stderr 管道移入 5s 块；`should_drain_present` 的 `scene_surge_spike` 收紧为 `prev_draws < 3500 && cur_draws >= 8500`（日常转视角 6500→10220 draws 不再误触 20–35 ms Present 排空）。
+  3. 补齐卡顿盲区计时 `inflight_wait_ms` / `adapt_wait_ms` / `submit_wait_ms`，并将 `launcher-config.json` 的 `LARP_PRESENT_MAX_INFLIGHT` 设为 `"4"` 对齐 Streamline 4× 的 `SetMaximumFrameLatency = 4`。
+- **隐藏桌面验证（`LarpHiddenBench`，`r99`）**：入世界过渡结束后连续 45s **0 次 hitch**，P99 稳定在 `42.6–51.0 ms`（均值 `45.1 ms`，基础 1% Low 约 `22.2 fps`），中位 `34.1–36.6 ms`，PSO `100.0%`，`moved=0`、`level=0`，主桌面泄漏窗口 `0`。
+
+## 真实桌面 4× XeFG（OptiScaler `InterpolationCount=3`）1% Low 专项排查与最终验收（2027-01-02）
+
+### 1. 根因定位（真实桌面 4× 开启下三线程时间轴归因）
+- **排除 GPU / Present / 渲染线程瓶颈**：稳态卡顿帧 `present_ms=0.3–0.4 ms`、`gpu_wait_ms=0.0 ms`、`prep_ms=5.5–6.2 ms`、`land_max_ms=37–38 ms`、`run_phases_ms=26.7–30.4 ms` 全部正常；卡顿帧 `dt_ms=67–76 ms`（约 `12.8–14.5 fps` 原生帧间隔）的唯一来源是**主线程 `frame_game_state_ingame_tick_q`（`game!0x812620`）单帧耗时尖峰 `tick_ms=74.0–82.3 ms`**，渲染线程 `render_gap_ms` 与提交线程 `first_exec_gap_ms` 均只是在等同一段主线程 tick。
+- **双快照安全栈采样（`SuspendThread` + `ReadProcessMemory` 2048B ×2，禁用跨恢复 `RtlVirtualUnwind`）**：尖峰发生在游戏原生物理/任务图同步门 `0x5098940`（`0x21b6ca0 -> 0x54267a0 -> ...` 的 `WaitForSingleObject`）及随后的 `0x23cf6a0` Main->Render 握手处，属于游戏自身模拟/流式加载边界的 CPU 尖峰，非 `vodka` 锁、提交或显存换页导致。测试用临时堆栈采集探针已全部移除。
+- **两个持久化配置负优化回退（关键修复）**：`docs/RDNA3_PITFALLS_AND_OPTIMIZATIONS.md` 早已记录 `LARP_PRESENT_MAX_INFLIGHT="4"` 与 `LARP_COPY_QUEUE_TILES="1"` 会恶化 1% Low，但用户 `launcher-config.json` 中仍被设为 `"4"` 和 `"1"`。改回 `"3"` 和 `"0"`（并保持 `subrenderWorkers=8`、`LARP_SUBMIT_AHEAD="1"`）后卡顿大幅减少。
+- **`LARP_EVEN_PACING=1`（偶数节拍对齐）A/B 实测正收益**：开启后 `LAST_BEGIN` pacing 避免 60Hz 固定 tick 栅格在 36ms 帧时间边界产生的相位滑动，已写入 `launcher-config.json` `customEnv`。
+
+### 2. 真实桌面 4× XeFG 实测对比（`subrenderWorkers=8`、`OptiScaler.ini` `InterpolationCount=3` & `Tweaks=true` 全程不变）
+| 测试轮次 | 关键配置 | 稳态原生平均 FPS | 中位帧时间 | 平均 P99（原生基础帧 1% Low） | 最大 P99 | 稳态卡顿数 | 4× XeFG 验证 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `STACK4_4x` / `STACK5_4x`（优化前） | `INFLIGHT=4`、`COPY_QUEUE_TILES=1` | ~26 fps | 37–39 ms | `47.1–55.3 ms`（`18.07–21.25 fps`） | `73.2–120.9 ms` | `4–12` | 开启（3） |
+| `AB_INFL3_CQT0_4x` | `INFLIGHT=3`、`COPY_QUEUE_TILES=0` | `26.85` | `37.2 ms` | `45.1 ms`（`22.17 fps`） | `61.7 ms` | `1` | `DLSSG_4X_EVENTS=2` |
+| `AB_EVEN_PACING_4x` | 上述 + `LARP_EVEN_PACING=1` | **`27.79`** | **`36.0 ms`** | `41.0 ms`（`24.36 fps`） | `55.3 ms` | `1` | `DLSSG_4X_EVENTS=2` |
+| **`FINAL_CLEAN_4x`（最终干净版验收）** | 持久化配置、无临时诊断代码、无任何环境变量覆盖 | **`27.17`** | **`36.8 ms`** | **`40.1 ms`（`24.94 fps`，折合 4× 输出约 100 fps）** | **`46.6 ms`** | **`0`** | `DLSSG_4X_EVENTS=2` |
+
+- **铁律再次确认**：`subrenderWorkers=8` 不可改为 `6`（`AB_SUB6_4x` 实测 `run_phases_ms` 由 `28 ms` 升至 `34–40 ms`、稳态卡顿增至 `7` 次）；`LARP_PRESENT_MAX_INFLIGHT` 保持 `"3"`、`LARP_COPY_QUEUE_TILES` 保持 `"0"`；显存 `card_mb` 峰值约 `12.2 GB`（`moved=0`、`level=0`、PSO `hit_rate=100.0%`），全程 0 掉驱动/0 TDR，用户画质 `settings.ini` 未锁只读且未降档。

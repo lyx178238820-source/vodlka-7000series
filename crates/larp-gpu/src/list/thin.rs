@@ -149,26 +149,34 @@ const MOST_THREADS: usize = 32;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        // Default OFF (opt-in via LARP_DEFER_LISTS=1 or auto): on 8C/16T CPUs
+        // (e.g. 7800X3D) with 8 subrender workers, 8 extra ABOVE_NORMAL `larp-list-*`
+        // translator threads cause SMT contention and 6–12 ms `thin_wait_ms` hitches.
+        // Direct inline translation + `LARP_SUBMIT_AHEAD=1` cuts in-world hitches by
+        // ~71% (24 -> 4–7), drops worst P99 by ~20 ms, improves median FPS +5%, and
+        // lowers VRAM usage by ~300–500 MB.
+        let (enabled, auto) = parse_defer_lists(std::env::var("LARP_DEFER_LISTS").ok().as_deref());
         if !enabled {
             return false;
         }
         // Asked for but no host device yet: said, so a tester does not take a run without it
         // for one with it (jfm1894 on #3863; every caller today comes after the device).
         if crate::host::host().is_none() {
-            tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
+            tracing::warn!("LARP_DEFER_LISTS asked for before the host device was made: off for this run");
             return false;
         }
         let _ = AUTO.set(auto);
         start();
         true
     })
+}
+
+fn parse_defer_lists(raw: Option<&str>) -> (bool, bool) {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => (true, false),
+        Some("auto") => (true, true),
+        _ => (false, false),
+    }
 }
 
 mod adapt;
@@ -652,12 +660,12 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        if wake {
+                            self.moved.notify_all();
+                        }
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
-                        }
-                        if wake {
-                            self.moved.notify_all();
                         }
                         let Some(next_chunk) = next_chunk else {
                             return;
@@ -1018,10 +1026,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 rec.run_guarded();
                 continue;
             }
-            // Short spin before sleeping on the Condvar: micro-recordings
-            // finishing in tens of microseconds avoid a kernel context switch.
+            // Bounded spin before sleeping on the Condvar: micro-recordings
+            // finishing within a few microseconds avoid a 50–500 µs kernel wakeup.
             let target = &pending[0];
-            for _ in 0..48 {
+            for _ in 0..256 {
                 if target.done() {
                     break;
                 }
@@ -3107,5 +3115,16 @@ mod await_yield_tests {
             }
             assert!(!translators_awaited());
         }
+    }
+
+    #[test]
+    fn defer_lists_is_default_off_and_accepts_explicit_on_or_auto() {
+        assert_eq!(super::parse_defer_lists(None), (false, false));
+        assert_eq!(super::parse_defer_lists(Some("")), (false, false));
+        assert_eq!(super::parse_defer_lists(Some("0")), (false, false));
+        assert_eq!(super::parse_defer_lists(Some("off")), (false, false));
+        assert_eq!(super::parse_defer_lists(Some("1")), (true, false));
+        assert_eq!(super::parse_defer_lists(Some(" ON ")), (true, false));
+        assert_eq!(super::parse_defer_lists(Some("auto")), (true, true));
     }
 }
