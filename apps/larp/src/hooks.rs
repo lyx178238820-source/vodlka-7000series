@@ -1008,6 +1008,8 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`larp_gpu::reflex`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
+    static BOOST: std::sync::Once = std::sync::Once::new();
+    BOOST.call_once(|| larp_hle::boost_title_thread("ingame_tick"));
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();

@@ -617,13 +617,25 @@ fn depth_now() -> (usize, usize) {
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // SAFETY: pseudo-handle is valid for the current thread; default BELOW_NORMAL so
+    // 12+ streaming decompression threads never preempt title main/render threads on
+    // 8C/16T CPUs (LARP_DSTORAGE_PRIO=normal opts back into NORMAL).
     unsafe {
+        static PRIO: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        let prio = *PRIO.get_or_init(|| {
+            use windows_sys::Win32::System::Threading::{
+                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            };
+            let p = match std::env::var("LARP_DSTORAGE_PRIO").ok() {
+                Some(v) if v.trim().eq_ignore_ascii_case("normal") => THREAD_PRIORITY_NORMAL,
+                _ => THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            tracing::info!(priority = p, "dstorage: worker thread priority");
+            p
+        });
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            prio,
         );
     }
     let mut on_ecores = true;

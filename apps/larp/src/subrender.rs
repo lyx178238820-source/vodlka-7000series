@@ -555,6 +555,8 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
     });
+    static BOOST: std::sync::Once = std::sync::Once::new();
+    BOOST.call_once(|| larp_hle::boost_title_thread("run_phases"));
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     original(list, b, c, d)

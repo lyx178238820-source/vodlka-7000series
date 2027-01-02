@@ -405,6 +405,30 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// Boosts a title frame-critical thread (main simulation tick or render phase
+/// runner) to `THREAD_PRIORITY_ABOVE_NORMAL` (+1) so layer background frame
+/// threads running at `ABOVE_NORMAL` and streaming threads do not preempt it.
+/// Opt-out via `LARP_TITLE_THREAD_BOOST=0`.
+pub fn boost_title_thread(role: &'static str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_TITLE_THREAD_BOOST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    });
+    if !on {
+        return;
+    }
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    // SAFETY: `current_thread()` is the calling thread's valid pseudo-handle.
+    let ok = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+        current_thread(),
+        THREAD_PRIORITY_ABOVE_NORMAL,
+    );
+    tracing::info!(role, ok = ok != 0, "title thread priority boosted to ABOVE_NORMAL");
+}
+
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run and sets the console's floating-point mode. Called first by such a thread.
 pub fn title_thread() {

@@ -292,8 +292,12 @@ pub(crate) fn prepare() {
     }
     WORKER.get_or_init(|| {
         let pool = Arc::new(WorkerPool::new());
+        let workers = std::env::var("LARP_MIP_EARLY_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(WORKERS, |n| n.clamp(1, WORKERS));
         let mut started = 0usize;
-        for i in 0..WORKERS {
+        for i in 0..workers {
             let p = pool.clone();
             let thread_name = format!("larp-mip-early-{i}");
             let spawn_name = thread_name.clone();
@@ -301,6 +305,13 @@ pub(crate) fn prepare() {
                 .name(spawn_name)
                 .spawn(move || {
                     larp_tracy::thread_name(&thread_name);
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
                     loop {
                         let job = p.pop();
                         if job
@@ -321,6 +332,7 @@ pub(crate) fn prepare() {
                 started += 1;
             }
         }
+        tracing::info!(workers = started, "mip_early: workers started at BELOW_NORMAL");
         (started > 0).then_some(pool)
     });
 }
